@@ -74,6 +74,10 @@ pub struct PortalProfile {
     #[serde(default)]
     pub portal_url: String,
     pub actions: Vec<RecordedAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logout_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logout_actions: Vec<RecordedAction>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -195,15 +199,58 @@ pub fn save_profile<L: Fn(&str)>(
     let profile = PortalProfile {
         ssid: ssid.to_string(),
         created_at: existing
-            .map(|p| p.created_at)
+            .as_ref()
+            .map(|p| p.created_at.clone())
             .unwrap_or_else(|| now.clone()),
         updated_at: now,
         portal_url: portal_url.to_string(),
         actions,
+        logout_url: existing.as_ref().and_then(|p| p.logout_url.clone()),
+        logout_actions: existing.map(|p| p.logout_actions).unwrap_or_default(),
     };
 
+    write_profile_file(&path, &profile)?;
+    Ok(path)
+}
+
+pub fn save_logout_profile(
+    ssid: &str,
+    logout_url: &str,
+    logout_actions: Vec<RecordedAction>,
+) -> Result<PathBuf, String> {
+    let dir = profiles_dir();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("Failed creating profiles dir: {e}"))?;
+
+    let path = profile_path_for_ssid(ssid);
+    let existing = load_profile(ssid);
+    let now = now_iso();
+    let profile = PortalProfile {
+        ssid: ssid.to_string(),
+        created_at: existing
+            .as_ref()
+            .map(|p| p.created_at.clone())
+            .unwrap_or_else(|| now.clone()),
+        updated_at: now,
+        portal_url: existing
+            .as_ref()
+            .map(|p| p.portal_url.clone())
+            .unwrap_or_default(),
+        actions: existing.map(|p| p.actions).unwrap_or_default(),
+        logout_url: Some(logout_url.to_string()),
+        logout_actions,
+    };
+
+    write_profile_file(&path, &profile)?;
+    Ok(path)
+}
+
+fn write_profile_file(path: &PathBuf, profile: &PortalProfile) -> Result<(), String> {
     let tmp_path = path.with_extension("json.tmp");
-    let json_text = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
+    let json_text = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
@@ -215,9 +262,9 @@ pub fn save_profile<L: Fn(&str)>(
         .map_err(|e| e.to_string())?;
     drop(f);
 
-    fs::rename(&tmp_path, &path).map_err(|e| e.to_string())?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    Ok(path)
+    fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
 pub fn list_profiles() -> Vec<PortalProfile> {
@@ -1026,7 +1073,14 @@ where
     for (i, action) in profile.actions.iter().enumerate() {
         let idx = i + 1;
         if is_online() {
-            log(&format!("Internet already restored before step {idx}!"));
+            log(&format!(
+                "Internet already restored before step {idx}; headless auto-login succeeded for '{}'!",
+                wifi.ssid
+            ));
+            notify_user(
+                &format!("Wi-Fi Reconnected: {}", wifi.ssid),
+                "Automatically completed captive portal login.",
+            );
             return true;
         }
 
@@ -1042,6 +1096,18 @@ where
         if idx > 1 {
             let delay_ms = action.delay_ms.clamp(400, 2000);
             thread::sleep(Duration::from_millis(delay_ms));
+            if is_online() {
+                log(&format!(
+                    "Internet restored after step {}; skipping remaining step(s) for '{}'!",
+                    idx - 1,
+                    wifi.ssid
+                ));
+                notify_user(
+                    &format!("Wi-Fi Reconnected: {}", wifi.ssid),
+                    "Automatically completed captive portal login.",
+                );
+                return true;
+            }
         }
 
         let mut resolved_action = action.clone();
@@ -1064,6 +1130,7 @@ where
         }
 
         let step_deadline = Instant::now() + Duration::from_secs(8);
+        let mut next_online_check = Instant::now() + Duration::from_millis(1200);
         let js = build_action_js(&resolved_action);
         let mut acted = false;
 
@@ -1089,10 +1156,37 @@ where
                     break;
                 }
             }
+            if idx > 1 && Instant::now() >= next_online_check {
+                next_online_check = Instant::now() + Duration::from_millis(1500);
+                if is_online() {
+                    log(&format!(
+                        "Internet restored after step {}; skipping remaining step(s) for '{}'!",
+                        idx - 1,
+                        wifi.ssid
+                    ));
+                    notify_user(
+                        &format!("Wi-Fi Reconnected: {}", wifi.ssid),
+                        "Automatically completed captive portal login.",
+                    );
+                    return true;
+                }
+            }
             thread::sleep(Duration::from_millis(250));
         }
 
         if !acted {
+            if idx > 1 && is_online() {
+                log(&format!(
+                    "Internet restored after step {}; headless auto-login succeeded for '{}'!",
+                    idx - 1,
+                    wifi.ssid
+                ));
+                notify_user(
+                    &format!("Wi-Fi Reconnected: {}", wifi.ssid),
+                    "Automatically completed captive portal login.",
+                );
+                return true;
+            }
             let cur_url = browser
                 .evaluate("location.href", Duration::from_secs(2))
                 .ok()
@@ -1243,6 +1337,328 @@ where
         thread::sleep(Duration::from_millis(300));
     }
     0
+}
+
+/// Headlessly replay learned logout actions on `logout_url` and verify Wi-Fi transitions to PORTAL.
+#[allow(clippy::too_many_arguments)]
+pub fn replay_portal_logout<F, L>(
+    wifi: &WifiInfo,
+    logout_url: &str,
+    logout_actions: &[RecordedAction],
+    check_url: &str,
+    logged_out_fn: Option<F>,
+    browser_override: Option<&str>,
+    replay_timeout: Duration,
+    allow_loopback: bool,
+    log: L,
+) -> bool
+where
+    F: Fn() -> bool,
+    L: Fn(&str),
+{
+    let dhcp = if wifi.iface.is_empty() {
+        None
+    } else {
+        Some(get_dhcp_config(wifi))
+    };
+    let dns_servers = dhcp
+        .as_ref()
+        .map(|d| d.dns_servers.clone())
+        .unwrap_or_default();
+    let search_domains = dhcp
+        .as_ref()
+        .map(|d| d.search_domains.clone())
+        .unwrap_or_default();
+
+    let is_logged_out = || -> bool {
+        if let Some(ref f) = logged_out_fn {
+            f()
+        } else {
+            check_connectivity(wifi, check_url, Duration::from_secs(5), Some(&dns_servers)).status
+                == ConnectivityStatus::Portal
+        }
+    };
+
+    log(&format!(
+        "Attempting headless logout for '{}' ({} saved step(s), url={logout_url})...",
+        wifi.ssid,
+        logout_actions.len()
+    ));
+
+    let iface_opt = if wifi.iface.is_empty() {
+        None
+    } else {
+        Some(wifi.iface.clone())
+    };
+
+    let Ok(proxy) = WifiSocksProxy::start(
+        iface_opt,
+        dns_servers.clone(),
+        search_domains,
+        allow_loopback,
+        Duration::from_secs(10),
+    ) else {
+        log("Failed to start local SOCKS5 proxy.");
+        return false;
+    };
+
+    let browser = match BrowserSession::launch(
+        true,
+        false,
+        Some(proxy.port),
+        "about:blank",
+        browser_override,
+        Duration::from_secs(15),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            log(&format!("Failed to launch headless browser: {e}"));
+            return false;
+        }
+    };
+
+    let load_sig = WakeSignal::new();
+    let nav_sig = WakeSignal::new();
+    let load_cb = load_sig.clone();
+    let nav_cb = nav_sig.clone();
+
+    browser.on_load(move || load_cb.notify());
+    browser.on_nav_started(move || nav_cb.notify());
+
+    load_sig.clear();
+    let _ = browser.navigate(logout_url);
+    load_sig.wait(Some(Duration::from_secs(8)));
+    thread::sleep(Duration::from_millis(500));
+
+    let total = logout_actions.len();
+    for (i, action) in logout_actions.iter().enumerate() {
+        let idx = i + 1;
+        if is_logged_out() {
+            log(&format!("Headless logout succeeded for '{}'!", wifi.ssid));
+            return true;
+        }
+        if idx > 1 {
+            let delay_ms = action.delay_ms.clamp(400, 2000);
+            thread::sleep(Duration::from_millis(delay_ms));
+            if is_logged_out() {
+                log(&format!("Headless logout succeeded for '{}'!", wifi.ssid));
+                return true;
+            }
+        }
+
+        let step_deadline = Instant::now() + Duration::from_secs(8);
+        let mut next_check = Instant::now() + Duration::from_millis(1200);
+        let js = build_action_js(action);
+        let mut acted = false;
+
+        while Instant::now() < step_deadline && browser.is_alive() {
+            if let Ok(res) = browser.evaluate(&js, Duration::from_secs(5)) {
+                if res.get("found").and_then(|v| v.as_bool()) == Some(true) {
+                    log(&format!(
+                        "  [logout {idx}/{total}] {} -> {}",
+                        action.kind,
+                        target_desc(&action.target)
+                    ));
+                    if res.get("needClick").and_then(|v| v.as_bool()) == Some(true) {
+                        let x = res.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let y = res.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        nav_sig.clear();
+                        load_sig.clear();
+                        let _ = browser.click_point(x, y);
+                        nav_sig.wait(Some(Duration::from_millis(800)));
+                        load_sig.wait(Some(Duration::from_secs(5)));
+                        thread::sleep(Duration::from_millis(400));
+                    }
+                    acted = true;
+                    break;
+                }
+            }
+            if idx > 1 && Instant::now() >= next_check {
+                next_check = Instant::now() + Duration::from_millis(1500);
+                if is_logged_out() {
+                    log(&format!("Headless logout succeeded for '{}'!", wifi.ssid));
+                    return true;
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+
+        if !acted {
+            if is_logged_out() {
+                log(&format!("Headless logout succeeded for '{}'!", wifi.ssid));
+                return true;
+            }
+            log(&format!(
+                "  [logout {idx}/{total}] Target element not found; falling back to browser."
+            ));
+            return false;
+        }
+    }
+
+    let deadline = Instant::now() + replay_timeout;
+    while Instant::now() < deadline {
+        if is_logged_out() {
+            log(&format!("Headless logout succeeded for '{}'!", wifi.ssid));
+            return true;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    log(&format!(
+        "Hotspot did not log out within {}s after headless replay.",
+        replay_timeout.as_secs()
+    ));
+    false
+}
+
+/// Open a bare isolated logout window, record user clicks, and save logout_url + actions if proved successful.
+#[allow(clippy::too_many_arguments)]
+pub fn record_portal_logout<F, L>(
+    wifi: &WifiInfo,
+    logout_url: &str,
+    check_url: &str,
+    logged_out_fn: Option<F>,
+    browser_override: Option<&str>,
+    allow_loopback: bool,
+    max_wait: Duration,
+    log: L,
+) -> (bool, Vec<RecordedAction>)
+where
+    F: Fn() -> bool,
+    L: Fn(&str) + Send + Sync + 'static,
+{
+    let log = Arc::new(log);
+    let dhcp = if wifi.iface.is_empty() {
+        None
+    } else {
+        Some(get_dhcp_config(wifi))
+    };
+    let dns_servers = dhcp
+        .as_ref()
+        .map(|d| d.dns_servers.clone())
+        .unwrap_or_default();
+    let search_domains = dhcp
+        .as_ref()
+        .map(|d| d.search_domains.clone())
+        .unwrap_or_default();
+
+    let is_logged_out = || -> bool {
+        if let Some(ref f) = logged_out_fn {
+            f()
+        } else {
+            check_connectivity(wifi, check_url, Duration::from_secs(5), Some(&dns_servers)).status
+                == ConnectivityStatus::Portal
+        }
+    };
+
+    log(&format!(
+        "Opening bare Wi-Fi logout window for '{}' ({logout_url})...",
+        wifi.ssid
+    ));
+
+    let recorder_src = RECORDER_JS.replace("__RECORD_PASSWORDS__", "false");
+    let raw_events: Arc<Mutex<Vec<RawEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut logged_out = false;
+
+    let iface_opt = if wifi.iface.is_empty() {
+        None
+    } else {
+        Some(wifi.iface.clone())
+    };
+
+    let Ok(proxy) = WifiSocksProxy::start(
+        iface_opt,
+        dns_servers.clone(),
+        search_domains,
+        allow_loopback,
+        Duration::from_secs(10),
+    ) else {
+        log("Failed to start local SOCKS5 proxy.");
+        return (false, Vec::new());
+    };
+
+    let browser = match BrowserSession::launch(
+        false,
+        true,
+        Some(proxy.port),
+        logout_url,
+        browser_override,
+        Duration::from_secs(15),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            log(&format!("Failed to launch browser: {e}"));
+            return (false, Vec::new());
+        }
+    };
+
+    let raw_events_cb = raw_events.clone();
+    let log_cb = log.clone();
+    if let Err(e) = browser.install_recorder(&recorder_src, move |payload| {
+        if let Ok(ev) = serde_json::from_str::<RawEvent>(payload) {
+            log_cb(&format!(
+                "  [recorded logout] {} -> {}",
+                ev.kind,
+                target_desc(&ev.target)
+            ));
+            raw_events_cb.lock().unwrap().push(ev);
+        }
+    }) {
+        log(&format!("Warning: logout recorder setup failed: {e}"));
+    }
+
+    if browser.kind == BrowserKind::Firefox {
+        let _ = browser.navigate(logout_url);
+    } else if let Ok(Value::String(cur)) = browser.evaluate("location.href", Duration::from_secs(2))
+    {
+        if cur.starts_with("chrome-error://") || cur == "about:blank" {
+            let _ = browser.navigate(logout_url);
+        }
+    }
+
+    let deadline = Instant::now() + max_wait;
+    let mut next_probe = Instant::now() + Duration::from_millis(1500);
+
+    while Instant::now() < deadline && browser.is_alive() {
+        if Instant::now() >= next_probe {
+            next_probe = Instant::now() + Duration::from_millis(1500);
+            if is_logged_out() {
+                logged_out = true;
+                thread::sleep(Duration::from_millis(800));
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    drop(browser);
+    drop(proxy);
+
+    if !logged_out {
+        logged_out = is_logged_out();
+    }
+
+    let actions = normalize_recorded_actions(&raw_events.lock().unwrap());
+    if logged_out {
+        match save_logout_profile(&wifi.ssid, logout_url, actions.clone()) {
+            Ok(path) => {
+                log(&format!(
+                    "Logged out! Saved logout URL + {} step(s) for '{}' -> {}",
+                    actions.len(),
+                    wifi.ssid,
+                    path.display()
+                ));
+            }
+            Err(e) => log(&format!("Logged out, but failed saving logout steps: {e}")),
+        }
+    } else {
+        log(&format!(
+            "Window closed without confirming logout on '{}'; logout URL/steps were not saved.",
+            wifi.ssid
+        ));
+    }
+
+    (logged_out, actions)
 }
 
 #[cfg(test)]
@@ -1533,6 +1949,8 @@ mod tests {
             updated_at: now_iso(),
             portal_url: format!("{base}/portal"),
             actions,
+            logout_url: None,
+            logout_actions: Vec::new(),
         };
         let u2 = unlocked.clone();
         let ok = replay_portal_login(
@@ -1555,5 +1973,155 @@ mod tests {
         );
         assert!(unlocked.load(Ordering::SeqCst));
         assert_eq!(clicks.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn e2e_two_click_profile_succeeds_when_only_one_click_needed_and_logout_replays() {
+        if find_browser(None).is_err() {
+            println!("Skipping browser e2e test (no supported browser installed)");
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock 1-click portal");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let online = Arc::new(AtomicBool::new(false));
+
+        let stop_bg = stop.clone();
+        let online_bg = online.clone();
+
+        const LOGIN_HTML: &str = r#"<!doctype html><html><body>
+          <a id="connect" href="/done">Connect</a>
+        </body></html>"#;
+        const DONE_HTML: &str = r#"<!doctype html><html><body><h1>Connected!</h1></body></html>"#;
+        const LOGOUT_HTML: &str = r#"<!doctype html><html><body>
+          <button id="logoutBtn" onclick="fetch('/do_logout').then(() => { document.body.innerText='Bye'; })">Logout</button>
+        </body></html>"#;
+
+        let server_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path == "/login" {
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", LOGIN_HTML.len(), LOGIN_HTML);
+                            let _ = sock.write_all(resp.as_bytes());
+                        } else if path == "/done" {
+                            online_bg.store(true, Ordering::SeqCst);
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", DONE_HTML.len(), DONE_HTML);
+                            let _ = sock.write_all(resp.as_bytes());
+                        } else if path == "/logout" {
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", LOGOUT_HTML.len(), LOGOUT_HTML);
+                            let _ = sock.write_all(resp.as_bytes());
+                        } else if path == "/do_logout" {
+                            online_bg.store(false, Ordering::SeqCst);
+                            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+                        } else {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let mock_wifi = WifiInfo {
+            iface: String::new(),
+            device_path: String::new(),
+            connection: "MockOneClick".into(),
+            ssid: "MockOneClick".into(),
+            security: "open".into(),
+        };
+
+        let click_connect = RecordedAction {
+            kind: "click".into(),
+            delay_ms: 1500,
+            page_host: format!("127.0.0.1:{port}"),
+            page_path: "/login".into(),
+            target: TargetDescriptor {
+                tag: "a".into(),
+                id: "connect".into(),
+                text: "Connect".into(),
+                css: "#connect".into(),
+                ..Default::default()
+            },
+            value: None,
+            secret_ref: None,
+            checked: None,
+        };
+        let profile = PortalProfile {
+            ssid: "MockOneClick".into(),
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            portal_url: format!("{base}/login"),
+            actions: vec![click_connect.clone(), click_connect],
+            logout_url: Some(format!("{base}/logout")),
+            logout_actions: vec![RecordedAction {
+                kind: "click".into(),
+                delay_ms: 0,
+                page_host: format!("127.0.0.1:{port}"),
+                page_path: "/logout".into(),
+                target: TargetDescriptor {
+                    tag: "button".into(),
+                    id: "logoutBtn".into(),
+                    text: "Logout".into(),
+                    css: "#logoutBtn".into(),
+                    ..Default::default()
+                },
+                value: None,
+                secret_ref: None,
+                checked: None,
+            }],
+        };
+
+        let o2 = online.clone();
+        let login_ok = replay_portal_login(
+            &mock_wifi,
+            &profile,
+            &format!("{base}/login"),
+            &format!("{base}/login"),
+            Some(move || o2.load(Ordering::SeqCst)),
+            None,
+            Duration::from_secs(5),
+            true,
+            |m| println!("[test-1click] {m}"),
+        );
+        assert!(
+            login_ok,
+            "2-click profile should succeed when 1 click suffices"
+        );
+        assert!(online.load(Ordering::SeqCst));
+
+        let o3 = online.clone();
+        let logout_ok = replay_portal_logout(
+            &mock_wifi,
+            profile.logout_url.as_deref().unwrap(),
+            &profile.logout_actions,
+            &format!("{base}/login"),
+            Some(move || !o3.load(Ordering::SeqCst)),
+            None,
+            Duration::from_secs(5),
+            true,
+            |m| println!("[test-logout] {m}"),
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server_thread.join();
+
+        assert!(logout_ok, "headless logout replay should log out cleanly");
+        assert!(!online.load(Ordering::SeqCst));
     }
 }

@@ -24,7 +24,7 @@ use network::{
 use notify::NotificationMonitor;
 use portal_session::{
     delete_profile, list_profiles, load_profile, open_dhcp_browser, record_portal_login,
-    replay_portal_login,
+    record_portal_logout, replay_portal_login, replay_portal_logout,
 };
 
 #[derive(Parser)]
@@ -153,8 +153,12 @@ struct BrowseArgs {
 
 #[derive(Args, Clone)]
 struct LogoutArgs {
-    /// Explicit logout URL (if omitted, probes common portal/gateway logout endpoints)
+    /// Explicit logout URL (if omitted, uses learned logout URL or probes common endpoints)
     url: Option<String>,
+
+    /// Always open the logout browser window to re-record logout steps
+    #[arg(long)]
+    record: bool,
 }
 
 #[derive(Args, Clone)]
@@ -449,20 +453,22 @@ fn cmd_watch(settings: &EffectiveSettings, cfg: &AppConfig, args: WatchArgs) -> 
                 notif_monitor.clear_login_prompt();
             }
             ConnectivityStatus::Portal => {
-                let via = if !trigger_reason.is_empty() {
-                    format!(" (triggered by {trigger_reason})")
-                } else {
-                    String::new()
-                };
-                log_line(&format!(
-                    "PORTAL DETECTED on '{}' ({}){via}: {}",
-                    wifi.ssid, wifi.iface, result.detail
-                ));
-                last_status = Some("PORTAL");
-
                 let in_cooldown = cancel_cooldown_until
                     .map(|until| Instant::now() < until)
                     .unwrap_or(false);
+                if !in_cooldown || last_status != Some("PORTAL") || verbose {
+                    let via = if !trigger_reason.is_empty() {
+                        format!(" (triggered by {trigger_reason})")
+                    } else {
+                        String::new()
+                    };
+                    log_line(&format!(
+                        "PORTAL DETECTED on '{}' ({}){via}: {}",
+                        wifi.ssid, wifi.iface, result.detail
+                    ));
+                }
+                last_status = Some("PORTAL");
+
                 if in_cooldown {
                     if verbose {
                         let rem = cancel_cooldown_until
@@ -638,11 +644,45 @@ fn cmd_logout(settings: &EffectiveSettings, args: LogoutArgs) -> i32 {
         return 1;
     };
 
+    let profile = load_profile(&wifi.ssid);
+
+    // 1. If we already learned a working logout URL + actions (and user didn't pass a new URL or --record),
+    // try headless logout first.
+    if args.url.is_none() && !args.record {
+        if let Some(ref p) = profile {
+            if let Some(ref saved_logout_url) = p.logout_url {
+                let ok = replay_portal_logout::<fn() -> bool, _>(
+                    &wifi,
+                    saved_logout_url,
+                    &p.logout_actions,
+                    &settings.check_url,
+                    None,
+                    settings.browser.as_deref(),
+                    settings.replay_timeout,
+                    false,
+                    log_line,
+                );
+                if ok {
+                    return 0;
+                }
+                log_line("Falling back to interactive logout browser to re-record...");
+            }
+        }
+    }
+
+    // 2. Choose target logout URL: explicit CLI URL -> saved logout_url -> auto-discovered endpoint
     let target_url = if let Some(u) = args.url {
-        Some(u)
+        let normalized = if u.contains("://") {
+            u
+        } else {
+            format!("http://{u}")
+        };
+        Some(normalized)
+    } else if let Some(saved_logout) = profile.as_ref().and_then(|p| p.logout_url.clone()) {
+        Some(saved_logout)
     } else {
-        let saved = load_profile(&wifi.ssid).map(|p| p.portal_url);
-        find_logout_url(&wifi, saved.as_deref())
+        let saved_portal = profile.as_ref().map(|p| p.portal_url.as_str());
+        find_logout_url(&wifi, saved_portal)
     };
 
     let Some(url) = target_url else {
@@ -654,15 +694,21 @@ fn cmd_logout(settings: &EffectiveSettings, args: LogoutArgs) -> i32 {
         return 1;
     };
 
-    log_line(&format!("Found portal logout page: {url}"));
-    open_dhcp_browser(
+    let (ok, _) = record_portal_logout::<fn() -> bool, _>(
         &wifi,
-        Some(&url),
-        false,
-        true,
+        &url,
+        &settings.check_url,
+        None,
         settings.browser.as_deref(),
+        false,
+        Duration::from_secs(180),
         log_line,
-    )
+    );
+    if ok {
+        0
+    } else {
+        1
+    }
 }
 
 fn cmd_replay(settings: &EffectiveSettings, args: ReplayArgs) -> i32 {

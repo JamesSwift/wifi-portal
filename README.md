@@ -21,7 +21,7 @@ Installs `~/.local/bin/wifi-portal` (`linux-x86_64`) and starts the `systemd --u
 wifi-portal login                 # Manually open bare Wi-Fi login window & record clicks
 wifi-portal browse [url]          # Open plain isolated browser over Wi-Fi DHCP (no recording)
 wifi-portal browse --gateway      # Open the Wi-Fi router/gateway directly
-wifi-portal logout [url]          # Open the hotspot's logout page (if supported, e.g. Cisco WLC)
+wifi-portal logout [url]          # Log out of the hotspot (learns URL + clicks for headless logout next time)
 wifi-portal check                 # Check Wi-Fi status: ONLINE / PORTAL / OFFLINE
 wifi-portal list                  # List saved hotspots
 wifi-portal show "Hotel_WiFi"     # Inspect saved steps (passwords stay in keyring)
