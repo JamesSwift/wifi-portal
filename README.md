@@ -1,86 +1,111 @@
 # wifi-portal
 
-Automatically detect, record, and headlessly replay public Wi-Fi captive portal logins on Linux — even while a full-tunnel VPN (**Tailscale**, **WireGuard**, **Mullvad**, **OpenVPN**, etc.) stays active.
+**Stay logged into public Wi-Fi on Linux — without ever turning off your VPN.**
 
-Built as a single ~3.2 MB native Rust binary (~1.5 MB cgroup RAM idle) using direct NetworkManager D-Bus (`zbus`), FreeDesktop Secret Service keyring storage (`org.freedesktop.secrets`), Linux `SO_BINDTODEVICE`, and any Chromium-based browser via Chrome DevTools Protocol (CDP).
+Hotel, hospital, cafe, and train Wi-Fi networks love timing you out and asking you to click "Connect" again. If you use **Tailscale** (especially with an exit node), **WireGuard**, **Mullvad**, or **OpenVPN**, the Wi-Fi splash page won't even load until you turn your VPN off.
 
-## How it works
+`wifi-portal` fixes that quietly in the background:
 
-1. **Zero-packet stall detection & event hooks (`wifi-portal watch`):**
-   - Watches `/proc/net/dev` (auto-detected VPN tunnel TX packets with `0` RX replies) and `/proc/net/snmp` (`Tcp.RetransSegs` without incoming segments) in memory to spot unanswered traffic within ~2 seconds without sending background packets.
-   - Subscribes directly to NetworkManager D-Bus signals (and `/run/tailscale/tailscaled.sock` if Tailscale is installed) with zero child daemons, caching Wi-Fi and DHCP state in memory.
-   - Runs a relaxed 60-second backup probe (`--interval 60`, or `--interval 0` for purely reactive mode) over Wi-Fi + raw DHCP DNS to distinguish `ONLINE` (`HTTP 204`), `PORTAL` (redirect / intercepted HTML / 511 / hijacked private DNS IP), and `OFFLINE` (timeouts — never falsely pops up when home broadband drops).
-2. **VPN bypass without disabling your VPN (`SO_BINDTODEVICE` SOCKS5 proxy):**
-   - Starts an ephemeral local SOCKS5 proxy that resolves hostnames using the Wi-Fi's raw DHCP `domain_name_servers` and `domain_name` search domains, and binds upstream sockets directly to the Wi-Fi interface via `SO_BINDTODEVICE` (no `sudo` required on Linux 5.7+).
-3. **Record once, replay headlessly:**
-   - The first time a portal appears on an SSID, opens a bare isolated browser window (`--app=`) routed through the Wi-Fi SOCKS5 proxy and records your clicks, checkboxes, selects, and form inputs via CDP (preserving deliberate double-clicks).
-   - Saves non-sensitive steps to `~/.config/wifi-portal/profiles/` (`0600`) and stores any `type="password"` inputs securely in your **desktop keyring** (KWallet / GNOME Keyring / KeePassXC via `org.freedesktop.secrets`) — passwords are never written in plaintext JSON.
-   - Next time that SSID requires re-authentication, replays the saved steps headlessly in the background. If internet isn't restored within 10 seconds (or a CAPTCHA is detected), opens a fresh visible window to let you complete login and re-record.
+- **No VPN toggling:** Opens portal pages directly over your Wi-Fi connection while your VPN stays up.
+- **Click once, then forget it:** The first time a hotspot asks you to log in, it pops up a clean bare window and remembers what you clicked or typed (passwords go straight into your desktop keyring).
+- **Automatic background re-login:** Whenever that hotspot times out — even while your screen is locked — `wifi-portal` detects the stall within ~2 seconds and clicks through for you invisibly. If anything changes (or a CAPTCHA appears), it pops up a fresh window for you to handle.
 
-## Requirements
-
-- Linux with kernel 5.7+ (unprivileged `SO_BINDTODEVICE`) and NetworkManager (D-Bus)
-- Rust toolchain (`cargo` / `rustc`) to build from source
-- Any Chromium-based browser (auto-detected in `PATH`: Chrome, Chromium, Brave, Vivaldi, Edge, Ungoogled Chromium, Opera — or specify `--browser` / `WIFI_PORTAL_BROWSER`). *(Ladybird support is planned once it leaves alpha and standardizes automation/proxy flags.)*
-- Optional: FreeDesktop Secret Service keyring (KWallet / GNOME Keyring) for password storage, and `kdialog` or `notify-send` for desktop notifications
-
-## Build & Install
+## Quick Install
 
 ```bash
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/JamesSwift/wifi-portal/main/install.sh | bash
 ```
 
-This builds `target/release/wifi-portal`, installs it to `~/.local/bin/wifi-portal`, and enables the `systemd --user` service (`wifi-portal.service`) under `graphical-session.target`.
+This downloads the prebuilt Linux `x86_64` binary to `~/.local/bin/wifi-portal` and enables the background `systemd --user` service (no `sudo` needed).
+
+**Needs:** Linux (kernel 5.7+) with NetworkManager and any Chromium-based browser already installed (Chrome, Chromium, Brave, Vivaldi, Edge, or Opera).
+
+## Everyday Commands
+
+Once installed, it runs automatically in the background. You also get a few handy CLI commands:
+
+```bash
+# Open a bare Wi-Fi login window manually & record your clicks (if auto-detection missed a portal)
+wifi-portal login
+
+# Open a plain isolated browser directly over Wi-Fi DHCP (bypassing your VPN, no recording)
+wifi-portal browse
+wifi-portal browse --gateway          # Open the Wi-Fi router/gateway IP directly
+
+# Check whether Wi-Fi is currently ONLINE, behind a PORTAL, or OFFLINE
+wifi-portal check
+
+# Manage saved hotspots
+wifi-portal list
+wifi-portal show "Hotel_WiFi"
+wifi-portal forget "Hotel_WiFi"       # Deletes saved steps + keyring passwords
+```
+
+---
 
 ## Configuration
 
-Copy [`config.example.toml`](config.example.toml) to `~/.config/wifi-portal/config.toml` to customize defaults (all keys are optional; CLI flags override the config file):
+Optional — copy [`config.example.toml`](config.example.toml) to `~/.config/wifi-portal/config.toml` to customize defaults (CLI flags always override the config file):
 
 ```bash
 mkdir -p ~/.config/wifi-portal
 cp config.example.toml ~/.config/wifi-portal/config.toml
-wifi-portal config   # Inspect effective settings, detected browser & VPN interface
+wifi-portal config   # Show effective settings, detected browser & VPN interface
 ```
 
-## Usage
+You can ignore home networks (`ignore_ssids`), choose a specific `--browser` (or set `WIFI_PORTAL_BROWSER`), set `--vpn-iface`, tune poll intervals, or disable password capture (`record_passwords = false`).
+
+---
+
+## Technical Details
+
+<details>
+<summary>How it works under the hood</summary>
+
+`wifi-portal` is a single ~3.2 MB native Rust binary (~1.5 MB cgroup RAM idle, zero child daemons):
+
+1. **Zero-packet stall detection:** Reads `/proc/net/dev` (auto-detected VPN tunnel TX packets with `0` RX replies) and `/proc/net/snmp` (`Tcp.RetransSegs` without incoming segments) in memory once per second. When active traffic goes unanswered for 2 seconds, it immediately runs a Wi-Fi portal check.
+2. **Event-driven hooks:** Subscribes directly to NetworkManager over D-Bus (`zbus`) and Tailscale's `/run/tailscale/tailscaled.sock` IPN bus (if present), caching Wi-Fi and DHCP state in memory. A relaxed 60-second backup check (`--interval 60`, or `--interval 0` for purely reactive mode) catches timeouts that happen while completely idle.
+3. **VPN bypass (`SO_BINDTODEVICE`):** Starts an ephemeral local SOCKS5 proxy that resolves hostnames using the Wi-Fi's raw DHCP `domain_name_servers` and `domain_name` search domains, and binds upstream sockets directly to the Wi-Fi interface via `SO_BINDTODEVICE` (unprivileged on Linux 5.7+).
+4. **Recording & headless replay (CDP):** Talks directly to your installed Chromium-based browser over Chrome DevTools Protocol (raw WebSocket, no Playwright/Selenium/Node).
+   - Interactive recording opens a bare `--app=` window, records clicks, checkboxes, selects, and text/password inputs across redirects and same-origin iframes (preserving deliberate double-clicks), and closes automatically once internet returns.
+   - Headless replay navigates straight to the detected portal redirect URL (`--headless=new`), executes each step using trusted CDP mouse events (`Input.dispatchMouseEvent`) and resilient element scoring, and waits up to 10 seconds for internet to return before falling back to a visible window.
+   - *(Ladybird browser support is planned once it leaves alpha and standardizes automation/proxy flags.)*
+
+</details>
+
+<details>
+<summary>Security & privacy model</summary>
+
+- **Ephemeral browser profile:** Every portal session launches the browser with a fresh temporary `--user-data-dir` (no cookies, extensions, or access to your normal profile), deleted immediately when the window closes.
+- **Keyring password storage:** `type="password"` inputs are stored in your desktop keyring via FreeDesktop Secret Service (`org.freedesktop.secrets` — KWallet, GNOME Keyring, KeePassXC) and referenced only by a random `secret_ref` ID in `~/.config/wifi-portal/profiles/` (`0600`). If no keyring daemon is available, passwords are omitted rather than written in plaintext. Pass `--no-record-passwords` (or `record_passwords = false`) to disable password capture altogether.
+- **Self-signed portal certificates:** Many Cisco/hotel captive portals serve self-signed HTTPS certs on private IPs (e.g. `192.0.2.1`). `wifi-portal` enables CDP `Security.setIgnoreCertificateErrors` *only* inside that throwaway portal window so headless replay isn't blocked by cert interstitials.
+- **CAPTCHA handling:** If a CAPTCHA widget (reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha) is detected during headless replay, replay aborts immediately and pops up a visible window for you to complete directly.
+
+</details>
+
+<details>
+<summary>Build from source & systemd logs</summary>
+
+### Build from source
+
+Requires a Rust toolchain (`cargo` / `rustc`):
 
 ```bash
-# Watch Wi-Fi and handle captive portals automatically (also run by systemd --user)
-wifi-portal watch
-
-# Single connectivity check directly over Wi-Fi
-wifi-portal check
-
-# Manually open bare isolated Wi-Fi browser & record login steps (for when detection fails)
-wifi-portal login
-wifi-portal login --gateway
-wifi-portal login --keep-open
-
-# Open a plain isolated browser using raw Wi-Fi DHCP config (bypasses VPN & local DNS; no recording)
-wifi-portal browse
-wifi-portal browse --gateway
-wifi-portal browse http://example.com
-
-# Manage saved SSID profiles
-wifi-portal list
-wifi-portal show "Hotel_WiFi"
-wifi-portal forget "Hotel_WiFi"   # Also deletes keyring secrets for that SSID
-wifi-portal replay
+git clone https://github.com/JamesSwift/wifi-portal.git
+cd wifi-portal
+./install.sh
 ```
 
-### Systemd service
+### Managing the background service
 
 ```bash
 systemctl --user status wifi-portal.service
 journalctl --user -u wifi-portal.service -f
+systemctl --user restart wifi-portal.service
 ```
 
-## Security notes
-
-- **Ephemeral browser sandbox:** Every portal session launches the browser with a fresh temporary `--user-data-dir` (no cookies, extensions, or access to your normal browser profile), deleted immediately on exit.
-- **Self-signed portal certificates:** Many Cisco/hotel captive portals serve self-signed HTTPS certificates on private IPs (e.g. `192.0.2.1`). `wifi-portal` enables CDP `Security.setIgnoreCertificateErrors` *only* inside that temporary portal window so captive portals can load without blocking headless replay.
-- **Keyring password storage:** `type="password"` inputs are stored in your system keyring via `org.freedesktop.secrets` and referenced only by a random `secret_ref` ID in the profile JSON. If no keyring daemon is available, password values are omitted rather than written in plaintext. Pass `--no-record-passwords` (or `record_passwords = false` in `config.toml`) to disable password capture completely.
-- **CAPTCHA handling:** If a CAPTCHA widget (reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha) is detected during headless replay, replay aborts immediately and opens the visible window for you to solve directly.
+</details>
 
 ## License
 
