@@ -13,7 +13,7 @@ Automatic public Wi-Fi captive portal login for Linux — without ever turning o
 curl -fsSL https://raw.githubusercontent.com/JamesSwift/wifi-portal/main/install.sh | bash
 ```
 
-Installs `~/.local/bin/wifi-portal` (`linux-x86_64`) and starts the `systemd --user` service (no `sudo` needed). Requires Linux 5.7+, NetworkManager, and Chrome, Chromium, Brave, Vivaldi, Edge, Opera, or Firefox.
+Installs `~/.local/bin/wifi-portal` (`linux-x86_64` / `linux-aarch64`) and starts the `systemd --user` service (no `sudo` needed). Requires Linux 5.7+, NetworkManager, and Chrome, Chromium, Brave, Vivaldi, Edge, Opera, or Firefox.
 
 ## Everyday Commands
 
@@ -21,12 +21,16 @@ Installs `~/.local/bin/wifi-portal` (`linux-x86_64`) and starts the `systemd --u
 wifi-portal login                 # Manually open bare Wi-Fi login window & record clicks
 wifi-portal browse [url]          # Open plain isolated browser over Wi-Fi DHCP (no recording)
 wifi-portal browse --gateway      # Open the Wi-Fi router/gateway directly
-wifi-portal logout [url]          # Log out of the hotspot (learns URL + clicks for headless logout next time)
+wifi-portal logout [url]          # Log out of the hotspot (learns URL + clicks; add --pause to stay logged out)
+wifi-portal test                  # Roundtrip logout -> re-login test with timing (--via-daemon to test watcher)
+wifi-portal pause [minutes]       # Pause background monitoring (until `wifi-portal resume`)
+wifi-portal resume                # Resume background monitoring
 wifi-portal check                 # Check Wi-Fi status: ONLINE / PORTAL / OFFLINE
 wifi-portal list                  # List saved hotspots
 wifi-portal show "Hotel_WiFi"     # Inspect saved steps (passwords stay in keyring)
 wifi-portal forget "Hotel_WiFi"   # Delete saved steps + keyring passwords
 wifi-portal config                # Show effective config, detected browser & VPN interface
+wifi-portal uninstall [--purge]   # Stop service and remove binary (--purge also deletes profiles & keyring secrets)
 ```
 
 ---

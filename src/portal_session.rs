@@ -1094,8 +1094,14 @@ where
         }
 
         if idx > 1 {
-            let delay_ms = action.delay_ms.clamp(400, 2000);
-            thread::sleep(Duration::from_millis(delay_ms));
+            // Form inputs/selects/checkboxes fire immediately; only pause briefly before a subsequent click
+            // when the previous action did not already trigger a full page reload.
+            let pause_ms = if action.kind == "click" {
+                action.delay_ms.clamp(250, 1000)
+            } else {
+                50
+            };
+            thread::sleep(Duration::from_millis(pause_ms));
             if is_online() {
                 log(&format!(
                     "Internet restored after step {}; skipping remaining step(s) for '{}'!",
@@ -1438,8 +1444,12 @@ where
             return true;
         }
         if idx > 1 {
-            let delay_ms = action.delay_ms.clamp(400, 2000);
-            thread::sleep(Duration::from_millis(delay_ms));
+            let pause_ms = if action.kind == "click" {
+                action.delay_ms.clamp(250, 1000)
+            } else {
+                50
+            };
+            thread::sleep(Duration::from_millis(pause_ms));
             if is_logged_out() {
                 log(&format!("Headless logout succeeded for '{}'!", wifi.ssid));
                 return true;

@@ -10,20 +10,40 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            asset: wifi-portal-linux-x86_64.tar.gz
+          - os: ubuntu-24.04-arm
+            asset: wifi-portal-linux-aarch64.tar.gz
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
       - name: Package release tarball
+        run: tar -czf "${{ matrix.asset }}" -C target/release wifi-portal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
         run: |
-          tar -czf wifi-portal-linux-x86_64.tar.gz -C target/release wifi-portal
-          sha256sum wifi-portal-linux-x86_64.tar.gz > SHA256SUMS
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            wifi-portal-linux-x86_64.tar.gz
-            SHA256SUMS
+          files: dist/*
           generate_release_notes: true

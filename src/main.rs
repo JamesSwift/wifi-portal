@@ -7,10 +7,13 @@ mod portal_session;
 mod socks_proxy;
 
 use std::collections::HashSet;
-use std::process::ExitCode;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
 use clap::{Args, Parser, Subcommand};
@@ -78,6 +81,12 @@ enum Commands {
     Browse(BrowseArgs),
     /// Open the hotspot's captive-portal logout page (if supported, e.g. Cisco WLC)
     Logout(LogoutArgs),
+    /// Run a full logout -> detect -> headless re-login roundtrip test on the current Wi-Fi
+    Test(TestArgs),
+    /// Pause background portal monitoring (optionally for N minutes)
+    Pause(PauseArgs),
+    /// Resume background portal monitoring
+    Resume,
     /// Replay saved steps for the current Wi-Fi SSID
     Replay(ReplayArgs),
     /// List saved SSID profiles
@@ -88,6 +97,8 @@ enum Commands {
     Forget { ssid: String },
     /// Show config file path and effective settings
     Config,
+    /// Stop/disable the systemd user service and remove the installed binary
+    Uninstall(UninstallArgs),
     /// Internal /proc reader microbenchmark
     #[command(hide = true)]
     BenchProc {
@@ -159,6 +170,30 @@ struct LogoutArgs {
     /// Always open the logout browser window to re-record logout steps
     #[arg(long)]
     record: bool,
+
+    /// Pause background monitoring so the daemon doesn't immediately log you back in
+    #[arg(long)]
+    pause: bool,
+}
+
+#[derive(Args, Clone)]
+struct TestArgs {
+    /// Let the running background wifi-portal.service perform detection & re-login instead of running replay directly
+    #[arg(long)]
+    via_daemon: bool,
+}
+
+#[derive(Args, Clone)]
+struct PauseArgs {
+    /// Optional number of minutes to pause before automatically resuming (omit for indefinite)
+    minutes: Option<u64>,
+}
+
+#[derive(Args, Clone)]
+struct UninstallArgs {
+    /// Also delete ~/.config/wifi-portal (saved profiles, config.toml) and all keyring secrets
+    #[arg(long)]
+    purge: bool,
 }
 
 #[derive(Args, Clone)]
@@ -203,6 +238,58 @@ impl EffectiveSettings {
             },
         }
     }
+}
+
+fn runtime_state_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    env::temp_dir()
+}
+
+fn pause_file_path() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    runtime_state_dir().join(format!("wifi-portal-{uid}.paused"))
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Returns None if not paused, Some(None) if paused indefinitely, or Some(Some(remaining_secs)).
+fn pause_remaining() -> Option<Option<u64>> {
+    let path = pause_file_path();
+    let raw = fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "indefinite" {
+        return Some(None);
+    }
+    if let Ok(until) = trimmed.parse::<u64>() {
+        let now = epoch_secs();
+        if now < until {
+            return Some(Some(until - now));
+        }
+        let _ = fs::remove_file(&path);
+    }
+    None
+}
+
+fn set_pause(minutes: Option<u64>) -> Result<(), String> {
+    let path = pause_file_path();
+    let body = match minutes {
+        Some(m) => (epoch_secs() + m.saturating_mul(60)).to_string(),
+        None => "indefinite".to_string(),
+    };
+    fs::write(&path, body).map_err(|e| format!("Failed writing {}: {e}", path.display()))
+}
+
+fn clear_pause() {
+    let _ = fs::remove_file(pause_file_path());
 }
 
 fn log_line(msg: &str) {
@@ -337,6 +424,35 @@ fn cmd_watch(settings: &EffectiveSettings, cfg: &AppConfig, args: WatchArgs) -> 
 
     while !stop.load(Ordering::Relaxed) {
         wake.clear();
+
+        if let Some(rem) = pause_remaining() {
+            if let Some(ref m) = stall_monitor {
+                m.set_paused(true);
+            }
+            notif_monitor.clear_login_prompt();
+            if last_status != Some("PAUSED") {
+                match rem {
+                    Some(secs) => log_line(&format!(
+                        "Monitoring paused for ~{}m (run `wifi-portal resume` to resume early).",
+                        secs.div_ceil(60)
+                    )),
+                    None => log_line(
+                        "Monitoring paused indefinitely (run `wifi-portal resume` to resume).",
+                    ),
+                }
+                last_status = Some("PAUSED");
+            }
+            // Check pause state every 5s so `wifi-portal resume` takes effect promptly
+            let sleep_for = rem
+                .map(|s| Duration::from_secs(s.clamp(1, 5)))
+                .unwrap_or(Duration::from_secs(5));
+            wake.wait(Some(sleep_for));
+            continue;
+        } else if last_status == Some("PAUSED") {
+            log_line("Monitoring resumed.");
+            last_status = None;
+        }
+
         let stall_reason = stall_monitor
             .as_ref()
             .map(|m| m.consume_reason())
@@ -644,6 +760,14 @@ fn cmd_logout(settings: &EffectiveSettings, args: LogoutArgs) -> i32 {
         return 1;
     };
 
+    if args.pause {
+        if let Err(e) = set_pause(None) {
+            log_line(&format!("Warning: {e}"));
+        } else {
+            log_line("Paused background monitoring (`wifi-portal resume` to re-enable).");
+        }
+    }
+
     let profile = load_profile(&wifi.ssid);
 
     // 1. If we already learned a working logout URL + actions (and user didn't pass a new URL or --record),
@@ -709,6 +833,197 @@ fn cmd_logout(settings: &EffectiveSettings, args: LogoutArgs) -> i32 {
     } else {
         1
     }
+}
+
+fn cmd_test(settings: &EffectiveSettings, args: TestArgs) -> i32 {
+    let Some(wifi) = detect_wifi(settings.iface.as_deref()) else {
+        log_line("No connected Wi-Fi interface.");
+        return 1;
+    };
+    let Some(profile) = load_profile(&wifi.ssid) else {
+        log_line(&format!(
+            "No saved login profile for '{}'. Run `wifi-portal login` first.",
+            wifi.ssid
+        ));
+        return 1;
+    };
+
+    // Pause daemon only during direct mode so it doesn't race with our test
+    let was_paused = pause_remaining().is_some();
+    if !args.via_daemon && !was_paused {
+        let _ = set_pause(Some(5));
+    }
+
+    let res_start = check_connectivity(&wifi, &settings.check_url, settings.timeout, None);
+    let total_t0 = Instant::now();
+    let mut logout_dur = Duration::ZERO;
+
+    if res_start.status == ConnectivityStatus::Online {
+        let t0 = Instant::now();
+        let logout_ok = if let Some(ref saved_logout) = profile.logout_url {
+            replay_portal_logout::<fn() -> bool, _>(
+                &wifi,
+                saved_logout,
+                &profile.logout_actions,
+                &settings.check_url,
+                None,
+                settings.browser.as_deref(),
+                settings.replay_timeout,
+                false,
+                log_line,
+            )
+        } else if let Some(found) = find_logout_url(&wifi, Some(&profile.portal_url)) {
+            let (ok, _) = record_portal_logout::<fn() -> bool, _>(
+                &wifi,
+                &found,
+                &settings.check_url,
+                None,
+                settings.browser.as_deref(),
+                false,
+                Duration::from_secs(120),
+                log_line,
+            );
+            ok
+        } else {
+            log_line(&format!(
+                "No logout URL known for '{}'. Run `wifi-portal logout <url>` once to teach it.",
+                wifi.ssid
+            ));
+            if !args.via_daemon && !was_paused {
+                clear_pause();
+            }
+            return 1;
+        };
+        logout_dur = t0.elapsed();
+        if !logout_ok {
+            log_line("FAIL: logout step did not drop Wi-Fi to PORTAL.");
+            if !args.via_daemon && !was_paused {
+                clear_pause();
+            }
+            return 1;
+        }
+    }
+
+    let after_logout = check_connectivity(&wifi, &settings.check_url, settings.timeout, None);
+    if after_logout.status != ConnectivityStatus::Portal {
+        log_line(&format!(
+            "Expected PORTAL after logout, got {} ({})",
+            after_logout.status.as_str(),
+            after_logout.detail
+        ));
+        if !args.via_daemon && !was_paused {
+            clear_pause();
+        }
+        return 1;
+    }
+
+    let relogin_t0 = Instant::now();
+    let relogin_ok = if args.via_daemon {
+        log_line("Waiting up to 30s for background wifi-portal.service to detect and re-login...");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ok = false;
+        while Instant::now() < deadline {
+            if check_connectivity(&wifi, &settings.check_url, settings.timeout, None).status
+                == ConnectivityStatus::Online
+            {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        ok
+    } else {
+        let portal_url = after_logout
+            .location
+            .as_deref()
+            .unwrap_or(&settings.check_url);
+        replay_portal_login::<fn() -> bool, _>(
+            &wifi,
+            &profile,
+            portal_url,
+            &settings.check_url,
+            None,
+            settings.browser.as_deref(),
+            settings.replay_timeout,
+            false,
+            log_line,
+        )
+    };
+    let relogin_dur = relogin_t0.elapsed();
+
+    if !args.via_daemon && !was_paused {
+        clear_pause();
+    }
+
+    if relogin_ok {
+        log_line(&format!(
+            "PASS: Logout {:.1}s -> Re-login {:.1}s (total {:.1}s) — ONLINE restored!",
+            logout_dur.as_secs_f64(),
+            relogin_dur.as_secs_f64(),
+            total_t0.elapsed().as_secs_f64()
+        ));
+        0
+    } else {
+        log_line("FAIL: Re-login did not restore ONLINE connectivity.");
+        1
+    }
+}
+
+fn cmd_pause(args: PauseArgs) -> i32 {
+    if let Err(e) = set_pause(args.minutes) {
+        eprintln!("{e}");
+        return 1;
+    }
+    match args.minutes {
+        Some(m) => println!("Paused wifi-portal monitoring for {m} minute(s)."),
+        None => println!("Paused wifi-portal monitoring (run `wifi-portal resume` to resume)."),
+    }
+    0
+}
+
+fn cmd_resume() -> i32 {
+    clear_pause();
+    println!("Resumed wifi-portal monitoring.");
+    0
+}
+
+fn cmd_uninstall(args: UninstallArgs) -> i32 {
+    let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
+    let service_file = home.join(".config/systemd/user/wifi-portal.service");
+    let bin_file = home.join(".local/bin/wifi-portal");
+
+    let _ = Command::new("systemctl")
+        .args(["--user", "disable", "--now", "wifi-portal.service"])
+        .status();
+
+    if service_file.exists() {
+        let _ = fs::remove_file(&service_file);
+        println!("Removed {}", service_file.display());
+    }
+    let _ = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+
+    clear_pause();
+
+    if args.purge {
+        for p in list_profiles() {
+            delete_profile(&p.ssid);
+        }
+        let cfg_dir = home.join(".config/wifi-portal");
+        if cfg_dir.exists() {
+            let _ = fs::remove_dir_all(&cfg_dir);
+            println!("Purged {} and keyring secrets.", cfg_dir.display());
+        }
+    }
+
+    if bin_file.exists() {
+        let _ = fs::remove_file(&bin_file);
+        println!("Removed {}", bin_file.display());
+    }
+
+    println!("wifi-portal uninstalled.");
+    0
 }
 
 fn cmd_replay(settings: &EffectiveSettings, args: ReplayArgs) -> i32 {
@@ -792,6 +1107,12 @@ fn cmd_config(settings: &EffectiveSettings, cfg: &AppConfig) -> i32 {
         "Passwords:   {} (stored in system keyring)",
         settings.record_passwords
     );
+    let pause_state = match pause_remaining() {
+        None => "active".to_string(),
+        Some(None) => "paused (indefinite)".to_string(),
+        Some(Some(s)) => format!("paused (~{}m remaining)", s.div_ceil(60)),
+    };
+    println!("Monitoring:  {pause_state}");
     if !cfg.ignore_ssids.is_empty() {
         println!("Ignored:     {}", cfg.ignore_ssids.join(", "));
     }
@@ -831,11 +1152,15 @@ fn main() -> ExitCode {
         Some(Commands::Login(args)) => cmd_login(&settings, args),
         Some(Commands::Browse(args)) => cmd_browse(&settings, args),
         Some(Commands::Logout(args)) => cmd_logout(&settings, args),
+        Some(Commands::Test(args)) => cmd_test(&settings, args),
+        Some(Commands::Pause(args)) => cmd_pause(args),
+        Some(Commands::Resume) => cmd_resume(),
         Some(Commands::Replay(args)) => cmd_replay(&settings, args),
         Some(Commands::List) => cmd_list(),
         Some(Commands::Show { ssid }) => cmd_show(&ssid),
         Some(Commands::Forget { ssid }) => cmd_forget(&ssid),
         Some(Commands::Config) => cmd_config(&settings, &cfg),
+        Some(Commands::Uninstall(args)) => cmd_uninstall(args),
         Some(Commands::BenchProc { iters }) => cmd_bench_proc(iters),
     };
     ExitCode::from(code as u8)

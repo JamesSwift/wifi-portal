@@ -5,6 +5,18 @@ REPO="JamesSwift/wifi-portal"
 BIN_DIR="$HOME/.local/bin"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
 
+if [ "${1:-}" = "--uninstall" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user disable --now wifi-portal.service 2>/dev/null || true
+    fi
+    rm -f "$SYSTEMD_DIR/wifi-portal.service" "$BIN_DIR/wifi-portal"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload 2>/dev/null || true
+    fi
+    echo "Uninstalled wifi-portal (saved profiles remain in ~/.config/wifi-portal; run with --purge via 'wifi-portal uninstall --purge' to remove them)."
+    exit 0
+fi
+
 mkdir -p "$BIN_DIR" "$SYSTEMD_DIR"
 
 # If invoked from inside a local git checkout with Cargo.toml, build from source;
@@ -22,7 +34,8 @@ if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
 else
     ARCH="$(uname -m)"
     case "$ARCH" in
-        x86_64|amd64) ASSET="wifi-portal-linux-x86_64.tar.gz" ;;
+        x86_64|amd64)  ASSET="wifi-portal-linux-x86_64.tar.gz" ;;
+        aarch64|arm64) ASSET="wifi-portal-linux-aarch64.tar.gz" ;;
         *)
             echo "No prebuilt binary for architecture '$ARCH' yet." >&2
             echo "Build from source instead: git clone https://github.com/$REPO && cd wifi-portal && ./install.sh" >&2
