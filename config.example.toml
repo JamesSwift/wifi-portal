@@ -1,0 +1,45 @@
+# Example configuration for wifi-portal
+# Copy to ~/.config/wifi-portal/config.toml (all keys are optional; CLI flags override this file)
+
+# Wi-Fi interface override (default: auto-detect via NetworkManager D-Bus)
+# iface = "wlp1s0"
+
+# VPN tunnel interface for unanswered-packet stall detection
+# (default: auto-detect tailscale0, wg*, mullvad*, tun*, etc.)
+# vpn_iface = "tailscale0"
+
+# Browser executable name or path (default: auto-detect Chrome/Chromium/Brave/Vivaldi/Edge/Opera)
+# browser = "chromium"
+
+# HTTP connectivity check URL
+# check_url = "http://connectivitycheck.gstatic.com/generate_204"
+
+# Backup poll interval in seconds (0 = purely event & packet-stall driven)
+interval = 60
+
+# Seconds of unanswered VPN/TCP packets before triggering an immediate portal check (0 = disable)
+stall_seconds = 2
+
+# Per-probe network timeout in seconds
+timeout = 5.0
+
+# Seconds to wait for internet after headless replay before opening a visible window
+replay_timeout = 10.0
+
+# Seconds to pause before re-opening the login window if closed without completing login
+cancel_cooldown = 120
+
+# Only monitor open/unencrypted Wi-Fi or SSIDs that already have a saved profile
+open_only = false
+
+# Wi-Fi SSIDs to never monitor
+ignore_ssids = [
+    # "Home_WiFi",
+]
+
+# Record password fields into your system keyring (KWallet / GNOME Keyring via Secret Service).
+# Passwords are never stored in plaintext JSON files.
+record_passwords = true
+
+# Log every poll cycle
+verbose = false
