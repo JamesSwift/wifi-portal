@@ -2,6 +2,7 @@ mod cdp;
 mod config;
 mod keyring;
 mod network;
+mod notify;
 mod portal_session;
 mod socks_proxy;
 
@@ -16,10 +17,11 @@ use clap::{Args, Parser, Subcommand};
 
 use config::{config_path, load_config, AppConfig};
 use network::{
-    check_connectivity, detect_vpn_iface, detect_wifi, get_dhcp_config, read_iface_packets,
-    read_tcp_counters, ConnectivityStatus, DhcpConfig, NetworkMonitor, PacketStallMonitor,
-    TailscaleMonitor, WakeSignal, WifiInfo, DEFAULT_CHECK_URL,
+    check_connectivity, detect_vpn_iface, detect_wifi, find_logout_url, get_dhcp_config,
+    read_iface_packets, read_tcp_counters, ConnectivityStatus, DhcpConfig, NetworkMonitor,
+    PacketStallMonitor, TailscaleMonitor, WakeSignal, WifiInfo, DEFAULT_CHECK_URL,
 };
+use notify::NotificationMonitor;
 use portal_session::{
     delete_profile, list_profiles, load_profile, open_dhcp_browser, record_portal_login,
     replay_portal_login,
@@ -40,7 +42,7 @@ struct Cli {
     #[arg(long, global = true)]
     vpn_iface: Option<String>,
 
-    /// Chromium-based browser binary name or path (default: auto-detect Chrome/Chromium/Brave/Vivaldi/Edge/Opera)
+    /// Browser binary name or path (default: auto-detect Chrome/Chromium/Brave/Vivaldi/Edge/Opera/Firefox)
     #[arg(long, global = true)]
     browser: Option<String>,
 
@@ -74,6 +76,8 @@ enum Commands {
     Login(LoginArgs),
     /// Open isolated browser using raw Wi-Fi DHCP config (bypasses VPN & local DNS; no recording)
     Browse(BrowseArgs),
+    /// Open the hotspot's captive-portal logout page (if supported, e.g. Cisco WLC)
+    Logout(LogoutArgs),
     /// Replay saved steps for the current Wi-Fi SSID
     Replay(ReplayArgs),
     /// List saved SSID profiles
@@ -145,6 +149,12 @@ struct BrowseArgs {
     /// Open the Wi-Fi DHCP router/gateway IP directly
     #[arg(long)]
     gateway: bool,
+}
+
+#[derive(Args, Clone)]
+struct LogoutArgs {
+    /// Explicit logout URL (if omitted, probes common portal/gateway logout endpoints)
+    url: Option<String>,
 }
 
 #[derive(Args, Clone)]
@@ -283,6 +293,7 @@ fn cmd_watch(settings: &EffectiveSettings, cfg: &AppConfig, args: WatchArgs) -> 
         None
     };
     let ts_monitor = TailscaleMonitor::start(wake.clone(), Duration::from_secs(10));
+    let notif_monitor = NotificationMonitor::start(wake.clone());
 
     let mut cached_wifi: Option<WifiInfo> = None;
     let mut cached_dhcp: Option<DhcpConfig> = None;
@@ -327,7 +338,13 @@ fn cmd_watch(settings: &EffectiveSettings, cfg: &AppConfig, args: WatchArgs) -> 
             .map(|m| m.consume_reason())
             .unwrap_or_default();
         let ts_reason = ts_monitor.consume_reason();
-        let trigger_reason = if !stall_reason.is_empty() {
+        let reopen_clicked = notif_monitor.take_reopen_requested();
+        if reopen_clicked {
+            cancel_cooldown_until = None;
+        }
+        let trigger_reason = if reopen_clicked {
+            "notification Log In button".to_string()
+        } else if !stall_reason.is_empty() {
             stall_reason
         } else {
             ts_reason
@@ -353,6 +370,7 @@ fn cmd_watch(settings: &EffectiveSettings, cfg: &AppConfig, args: WatchArgs) -> 
                 last_status = Some("NO_WIFI");
                 last_ssid = None;
                 cancel_cooldown_until = None;
+                notif_monitor.clear_login_prompt();
             }
             wait_next();
             continue;
@@ -371,6 +389,7 @@ fn cmd_watch(settings: &EffectiveSettings, cfg: &AppConfig, args: WatchArgs) -> 
             last_ssid = Some(wifi.ssid.clone());
             last_status = None;
             cancel_cooldown_until = None;
+            notif_monitor.clear_login_prompt();
             if let Some(ref m) = stall_monitor {
                 m.reset();
             }
@@ -427,6 +446,7 @@ fn cmd_watch(settings: &EffectiveSettings, cfg: &AppConfig, args: WatchArgs) -> 
                 }
                 last_status = Some("ONLINE");
                 cancel_cooldown_until = None;
+                notif_monitor.clear_login_prompt();
             }
             ConnectivityStatus::Portal => {
                 let via = if !trigger_reason.is_empty() {
@@ -465,11 +485,14 @@ fn cmd_watch(settings: &EffectiveSettings, cfg: &AppConfig, args: WatchArgs) -> 
                     if ok {
                         last_status = Some("ONLINE");
                         cancel_cooldown_until = None;
+                        notif_monitor.clear_login_prompt();
                     } else {
                         cancel_cooldown_until =
                             Some(Instant::now() + Duration::from_secs(cancel_cooldown));
+                        notif_monitor.show_login_prompt(&wifi.ssid);
                         log_line(&format!(
-                            "Portal not cleared; waiting {cancel_cooldown}s before prompting again (or reconnect Wi-Fi to retry immediately)."
+                            "Portal not cleared; notification posted with Log In / Dismiss buttons (cooldown {}s).",
+                            cancel_cooldown
                         ));
                     }
                 }
@@ -498,6 +521,7 @@ fn cmd_watch(settings: &EffectiveSettings, cfg: &AppConfig, args: WatchArgs) -> 
         m.stop();
     }
     ts_monitor.stop();
+    notif_monitor.stop();
     0
 }
 
@@ -602,6 +626,40 @@ fn cmd_browse(settings: &EffectiveSettings, args: BrowseArgs) -> i32 {
         &wifi,
         args.url.as_deref(),
         args.gateway,
+        false,
+        settings.browser.as_deref(),
+        log_line,
+    )
+}
+
+fn cmd_logout(settings: &EffectiveSettings, args: LogoutArgs) -> i32 {
+    let Some(wifi) = detect_wifi(settings.iface.as_deref()) else {
+        log_line("No connected Wi-Fi interface.");
+        return 1;
+    };
+
+    let target_url = if let Some(u) = args.url {
+        Some(u)
+    } else {
+        let saved = load_profile(&wifi.ssid).map(|p| p.portal_url);
+        find_logout_url(&wifi, saved.as_deref())
+    };
+
+    let Some(url) = target_url else {
+        log_line(&format!(
+            "No logout page found for '{}' (captive portals have no universal logout standard).",
+            wifi.ssid
+        ));
+        log_line("Tip: pass a URL explicitly with `wifi-portal logout <url>`, or toggle Wi-Fi.");
+        return 1;
+    };
+
+    log_line(&format!("Found portal logout page: {url}"));
+    open_dhcp_browser(
+        &wifi,
+        Some(&url),
+        false,
+        true,
         settings.browser.as_deref(),
         log_line,
     )
@@ -674,8 +732,8 @@ fn cmd_config(settings: &EffectiveSettings, cfg: &AppConfig) -> i32 {
             "not present, using defaults"
         }
     );
-    let browser = cdp::find_chrome_binary(settings.browser.as_deref())
-        .map(|p| p.display().to_string())
+    let browser = cdp::find_browser(settings.browser.as_deref())
+        .map(|b| format!("{} ({:?})", b.path.display(), b.kind))
         .unwrap_or_else(|e| format!("not found ({e})"));
     let vpn =
         detect_vpn_iface(settings.vpn_iface.as_deref()).unwrap_or_else(|| "(none detected)".into());
@@ -726,6 +784,7 @@ fn main() -> ExitCode {
         Some(Commands::Check) => cmd_check(&settings),
         Some(Commands::Login(args)) => cmd_login(&settings, args),
         Some(Commands::Browse(args)) => cmd_browse(&settings, args),
+        Some(Commands::Logout(args)) => cmd_logout(&settings, args),
         Some(Commands::Replay(args)) => cmd_replay(&settings, args),
         Some(Commands::List) => cmd_list(),
         Some(Commands::Show { ssid }) => cmd_show(&ssid),

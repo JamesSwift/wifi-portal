@@ -824,6 +824,54 @@ fn http_probe_via_iface(
     Ok((code, reason, location, body_prefix))
 }
 
+/// Probe candidate captive-portal logout URLs over Wi-Fi (returns the first HTTP 200 URL).
+pub fn find_logout_url(wifi: &WifiInfo, saved_portal_url: Option<&str>) -> Option<String> {
+    let dhcp = get_dhcp_config(wifi);
+    let mut hosts: Vec<String> = Vec::new();
+
+    if let Some(u) = saved_portal_url {
+        if let Ok((h, p, _)) = split_http_url(u) {
+            let hp = if p == 80 { h } else { format!("{h}:{p}") };
+            if !hosts.contains(&hp) {
+                hosts.push(hp);
+            }
+        }
+    }
+    if !dhcp.dhcp_server.is_empty() && !hosts.contains(&dhcp.dhcp_server) {
+        hosts.push(dhcp.dhcp_server.clone());
+    }
+    if !dhcp.gateway.is_empty() && !hosts.contains(&dhcp.gateway) {
+        hosts.push(dhcp.gateway.clone());
+    }
+
+    let timeout = Duration::from_secs(2);
+    for host_port in hosts {
+        let host = host_port.split(':').next().unwrap_or(&host_port);
+        let Ok((ips, _)) = resolve_via_wifi(
+            host,
+            &wifi.iface,
+            &dhcp.dns_servers,
+            timeout,
+            &dhcp.search_domains,
+        ) else {
+            continue;
+        };
+        let target_ip = ips[0];
+        for path in ["/logout.html", "/logout"] {
+            let url = format!("http://{host_port}{path}");
+            if let Ok((200, _, _, body)) =
+                http_probe_via_iface(&url, target_ip, &wifi.iface, timeout)
+            {
+                let low = String::from_utf8_lossy(&body).to_ascii_lowercase();
+                if low.contains("logout") || low.contains("logoff") || low.contains("disconnect") {
+                    return Some(url);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn extract_html_redirect(body: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(body);
     let lower = text.to_ascii_lowercase();

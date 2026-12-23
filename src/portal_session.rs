@@ -5,21 +5,22 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::cdp::CDPBrowser;
+use crate::cdp::{BrowserKind, BrowserSession};
 use crate::keyring;
 use crate::network::{
     check_connectivity, get_dhcp_config, ConnectivityStatus, WakeSignal, WifiInfo,
 };
+use crate::notify;
 use crate::socks_proxy::WifiSocksProxy;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -250,23 +251,26 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Non-blocking desktop notification that properly reaps its child (no defunct zombies).
+/// Non-blocking desktop notification via FreeDesktop D-Bus (with kdialog/notify-send fallback).
 pub fn notify_user(title: &str, message: &str) {
+    if notify::notify_info(title, message).is_some() {
+        return;
+    }
     let title = title.to_string();
     let message = message.to_string();
     thread::spawn(move || {
         let child = if let Some(bin) = find_in_path("notify-send") {
             Command::new(bin)
                 .args(["-a", "wifi-portal", &title, &message])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .ok()
         } else if let Some(bin) = find_in_path("kdialog") {
             Command::new(bin)
                 .args(["--title", &title, "--passivepopup", &message, "6"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .ok()
         } else {
@@ -810,49 +814,24 @@ where
         return (false, Vec::new());
     };
 
-    let browser = match CDPBrowser::launch(
+    let browser = match BrowserSession::launch(
         false,
-        true, // bare --app= window for portal login
+        true, // bare window (--app=<portal_url> on Chromium, userChrome.css on Firefox)
         Some(proxy.port),
-        "about:blank",
+        portal_url,
         browser_override,
         Duration::from_secs(15),
     ) {
         Ok(b) => b,
         Err(e) => {
-            log(&format!("Failed to launch Chrome: {e}"));
+            log(&format!("Failed to launch browser: {e}"));
             return (false, Vec::new());
         }
     };
 
-    let t = Duration::from_secs(10);
-    let _ = browser.send("Page.enable", None, t);
-    let _ = browser.send("Runtime.enable", None, t);
-    let _ = browser.send(
-        "Security.setIgnoreCertificateErrors",
-        Some(json!({"ignore": true})),
-        t,
-    );
-    let _ = browser.send(
-        "Runtime.addBinding",
-        Some(json!({"name": "__wifiPortalRecord"})),
-        t,
-    );
-    let _ = browser.send(
-        "Page.addScriptToEvaluateOnNewDocument",
-        Some(json!({"source": recorder_src})),
-        t,
-    );
-
     let raw_events_cb = raw_events.clone();
     let log_cb = log.clone();
-    browser.on("Runtime.bindingCalled", move |params| {
-        if params.get("name").and_then(|v| v.as_str()) != Some("__wifiPortalRecord") {
-            return;
-        }
-        let Some(payload) = params.get("payload").and_then(|v| v.as_str()) else {
-            return;
-        };
+    if let Err(e) = browser.install_recorder(&recorder_src, move |payload| {
         if let Ok(ev) = serde_json::from_str::<RawEvent>(payload) {
             log_cb(&format!(
                 "  [recorded] {} -> {}",
@@ -861,28 +840,29 @@ where
             ));
             raw_events_cb.lock().unwrap().push(ev);
         }
-    });
+    }) {
+        log(&format!("Warning: recorder setup failed: {e}"));
+    }
 
     let first_url_cb = first_portal_url.clone();
     let initial_url_owned = portal_url.to_string();
-    browser.on("Page.frameNavigated", move |params| {
-        let Some(frame) = params.get("frame") else {
-            return;
-        };
-        if frame.get("parentId").is_some() {
-            return;
-        }
-        if let Some(u) = frame.get("url").and_then(|v| v.as_str()) {
-            if u.starts_with("http") && !u.contains("generate_204") {
-                let mut g = first_url_cb.lock().unwrap();
-                if *g == initial_url_owned {
-                    *g = u.to_string();
-                }
+    browser.on_top_url(move |u| {
+        if u.starts_with("http") && !u.contains("generate_204") {
+            let mut g = first_url_cb.lock().unwrap();
+            if *g == initial_url_owned {
+                *g = u.to_string();
             }
         }
     });
 
-    let _ = browser.navigate(portal_url);
+    if browser.kind == BrowserKind::Firefox {
+        let _ = browser.navigate(portal_url);
+    } else if let Ok(Value::String(cur)) = browser.evaluate("location.href", Duration::from_secs(2))
+    {
+        if cur.starts_with("chrome-error://") || cur == "about:blank" {
+            let _ = browser.navigate(portal_url);
+        }
+    }
 
     let deadline = Instant::now() + max_wait;
     let mut next_probe = Instant::now() + Duration::from_secs(2);
@@ -1014,7 +994,7 @@ where
         return false;
     };
 
-    let browser = match CDPBrowser::launch(
+    let browser = match BrowserSession::launch(
         true,
         false,
         Some(proxy.port),
@@ -1024,7 +1004,7 @@ where
     ) {
         Ok(b) => b,
         Err(e) => {
-            log(&format!("Failed to launch headless Chrome: {e}"));
+            log(&format!("Failed to launch headless browser: {e}"));
             return false;
         }
     };
@@ -1034,17 +1014,8 @@ where
     let load_cb = load_sig.clone();
     let nav_cb = nav_sig.clone();
 
-    browser.on("Page.loadEventFired", move |_| load_cb.notify());
-    browser.on("Page.frameStartedLoading", move |_| nav_cb.notify());
-
-    let t = Duration::from_secs(10);
-    let _ = browser.send("Page.enable", None, t);
-    let _ = browser.send("Runtime.enable", None, t);
-    let _ = browser.send(
-        "Security.setIgnoreCertificateErrors",
-        Some(json!({"ignore": true})),
-        t,
-    );
+    browser.on_load(move || load_cb.notify());
+    browser.on_nav_started(move || nav_cb.notify());
 
     load_sig.clear();
     let _ = browser.navigate(portal_url);
@@ -1166,6 +1137,7 @@ pub fn open_dhcp_browser<L>(
     wifi: &WifiInfo,
     url: Option<&str>,
     use_gateway: bool,
+    app_mode: bool,
     browser_override: Option<&str>,
     log: L,
 ) -> i32
@@ -1244,29 +1216,28 @@ where
         return 1;
     };
 
-    let browser = match CDPBrowser::launch(
+    let browser = match BrowserSession::launch(
         false,
-        false, // full address bar for manual browsing
+        app_mode,
         Some(proxy.port),
-        "about:blank",
+        &start_url,
         browser_override,
         Duration::from_secs(15),
     ) {
         Ok(b) => b,
         Err(e) => {
-            log(&format!("Failed to launch Chrome: {e}"));
+            log(&format!("Failed to launch browser: {e}"));
             return 1;
         }
     };
 
-    let t = Duration::from_secs(10);
-    let _ = browser.send("Page.enable", None, t);
-    let _ = browser.send(
-        "Security.setIgnoreCertificateErrors",
-        Some(json!({"ignore": true})),
-        t,
-    );
-    let _ = browser.navigate(&start_url);
+    if browser.kind == BrowserKind::Chromium {
+        if let Ok(Value::String(cur)) = browser.evaluate("location.href", Duration::from_secs(2)) {
+            if cur.starts_with("chrome-error://") || cur == "about:blank" {
+                let _ = browser.navigate(&start_url);
+            }
+        }
+    }
 
     while browser.is_alive() {
         thread::sleep(Duration::from_millis(300));
@@ -1277,7 +1248,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cdp::find_chrome_binary;
+    use crate::cdp::find_browser;
+    use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1357,8 +1329,8 @@ mod tests {
 
     #[test]
     fn e2e_self_contained_mock_portal_record_and_replay() {
-        if find_chrome_binary(None).is_err() {
-            println!("Skipping browser e2e test (no Chromium-based browser installed)");
+        if find_browser(None).is_err() {
+            println!("Skipping browser e2e test (no supported browser installed)");
             return;
         }
 
@@ -1446,7 +1418,7 @@ mod tests {
         // 1. Record user inputs via CDP recorder (room, password, checkbox, double-click Connect)
         let raw_events: Arc<Mutex<Vec<RawEvent>>> = Arc::new(Mutex::new(Vec::new()));
         {
-            let browser = CDPBrowser::launch(
+            let browser = BrowserSession::launch(
                 true,
                 false,
                 None,
@@ -1454,42 +1426,23 @@ mod tests {
                 None,
                 Duration::from_secs(15),
             )
-            .expect("launch headless chrome for recording");
+            .expect("launch headless browser for recording");
 
             let loaded = WakeSignal::new();
             let l2 = loaded.clone();
-            browser.on("Page.loadEventFired", move |_| l2.notify());
+            browser.on_load(move || l2.notify());
 
             let evs = raw_events.clone();
-            browser.on("Runtime.bindingCalled", move |params| {
-                if params.get("name").and_then(|v| v.as_str()) == Some("__wifiPortalRecord") {
-                    if let Some(p) = params.get("payload").and_then(|v| v.as_str()) {
-                        if let Ok(e) = serde_json::from_str::<RawEvent>(p) {
-                            evs.lock().unwrap().push(e);
-                        }
-                    }
-                }
-            });
-
-            let t = Duration::from_secs(10);
-            browser.send("Page.enable", None, t).unwrap();
-            browser.send("Runtime.enable", None, t).unwrap();
-            browser
-                .send(
-                    "Runtime.addBinding",
-                    Some(json!({"name": "__wifiPortalRecord"})),
-                    t,
-                )
-                .unwrap();
             let rec_js = RECORDER_JS.replace("__RECORD_PASSWORDS__", "true");
             browser
-                .send(
-                    "Page.addScriptToEvaluateOnNewDocument",
-                    Some(json!({"source": rec_js})),
-                    t,
-                )
+                .install_recorder(&rec_js, move |p| {
+                    if let Ok(e) = serde_json::from_str::<RawEvent>(p) {
+                        evs.lock().unwrap().push(e);
+                    }
+                })
                 .unwrap();
 
+            let t = Duration::from_secs(10);
             browser.navigate(&format!("{base}/generate_204")).unwrap();
             loaded.wait(Some(Duration::from_secs(8)));
             thread::sleep(Duration::from_millis(300));

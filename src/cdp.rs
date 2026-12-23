@@ -1,9 +1,11 @@
-//! Pure-Rust RFC 6455 WebSocket + Chrome DevTools Protocol (CDP) client & Chrome launcher.
+//! Pure-Rust browser automation supporting both:
+//! - Chromium-based browsers via Chrome DevTools Protocol (CDP)
+//! - Firefox-based browsers via WebDriver BiDi (--remote-debugging-port)
 
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -34,7 +36,55 @@ const CHROMIUM_CANDIDATES: &[&str] = &[
     "opera",
 ];
 
-pub fn find_chrome_binary(override_bin: Option<&str>) -> Result<PathBuf, String> {
+const FIREFOX_CANDIDATES: &[&str] = &[
+    "firefox",
+    "firefox-esr",
+    "librewolf",
+    "zen-browser",
+    "waterfox",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserKind {
+    Chromium,
+    Firefox,
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedBrowser {
+    pub path: PathBuf,
+    pub kind: BrowserKind,
+}
+
+fn classify_browser_name(path: &Path) -> BrowserKind {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.contains("firefox")
+        || name.contains("librewolf")
+        || name.contains("waterfox")
+        || name.contains("zen")
+    {
+        BrowserKind::Firefox
+    } else {
+        BrowserKind::Chromium
+    }
+}
+
+/// Skip Ubuntu/KDE neon's `/usr/sbin/firefox` stub script when no actual Firefox binary exists.
+fn is_usable_browser_binary(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if path == Path::new("/usr/sbin/firefox") {
+        return Path::new("/snap/bin/firefox").is_file() || Path::new("/usr/bin/firefox").is_file();
+    }
+    true
+}
+
+pub fn find_browser(override_bin: Option<&str>) -> Result<DetectedBrowser, String> {
     let env_bin = env::var("WIFI_PORTAL_BROWSER").ok();
     let requested = override_bin
         .filter(|s| !s.trim().is_empty())
@@ -44,13 +94,19 @@ pub fn find_chrome_binary(override_bin: Option<&str>) -> Result<PathBuf, String>
 
     if let Some(req) = requested {
         let p = PathBuf::from(req);
-        if p.is_file() {
-            return Ok(p);
+        if is_usable_browser_binary(&p) {
+            return Ok(DetectedBrowser {
+                kind: classify_browser_name(&p),
+                path: p,
+            });
         }
         for dir in env::split_paths(&path_var) {
             let cand = dir.join(req);
-            if cand.is_file() {
-                return Ok(cand);
+            if is_usable_browser_binary(&cand) {
+                return Ok(DetectedBrowser {
+                    kind: classify_browser_name(&cand),
+                    path: cand,
+                });
             }
         }
         return Err(format!(
@@ -61,14 +117,31 @@ pub fn find_chrome_binary(override_bin: Option<&str>) -> Result<PathBuf, String>
     for name in CHROMIUM_CANDIDATES {
         for dir in env::split_paths(&path_var) {
             let cand = dir.join(name);
-            if cand.is_file() {
-                return Ok(cand);
+            if is_usable_browser_binary(&cand) {
+                return Ok(DetectedBrowser {
+                    path: cand,
+                    kind: BrowserKind::Chromium,
+                });
             }
         }
     }
+
+    for name in FIREFOX_CANDIDATES {
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if is_usable_browser_binary(&cand) {
+                return Ok(DetectedBrowser {
+                    path: cand,
+                    kind: BrowserKind::Firefox,
+                });
+            }
+        }
+    }
+
     Err(format!(
-        "No Chromium-based browser found in PATH (checked: {}). Pass --browser <path> or set WIFI_PORTAL_BROWSER.",
-        CHROMIUM_CANDIDATES.join(", ")
+        "No supported browser found in PATH (checked Chromium: {}; Firefox: {}). Pass --browser <path> or set WIFI_PORTAL_BROWSER.",
+        CHROMIUM_CANDIDATES.join(", "),
+        FIREFOX_CANDIDATES.join(", ")
     ))
 }
 
@@ -359,7 +432,9 @@ struct PendingReply {
     cvar: Condvar,
 }
 
-pub struct CDPBrowser {
+/// Unified isolated browser session backed by Chromium CDP or Firefox WebDriver BiDi.
+pub struct BrowserSession {
+    pub kind: BrowserKind,
     user_data_dir: PathBuf,
     child: Mutex<Option<Child>>,
     ws: Arc<SimpleWebSocket>,
@@ -367,9 +442,10 @@ pub struct CDPBrowser {
     pending: Arc<Mutex<HashMap<u64, Arc<PendingReply>>>>,
     handlers: Arc<Mutex<HashMap<String, Vec<EventCallback>>>>,
     closed: Arc<AtomicBool>,
+    bidi_context: Option<String>,
 }
 
-impl CDPBrowser {
+impl BrowserSession {
     pub fn launch(
         headless: bool,
         app_mode: bool,
@@ -378,10 +454,38 @@ impl CDPBrowser {
         browser_override: Option<&str>,
         startup_timeout: Duration,
     ) -> Result<Self, String> {
-        let chrome_bin = find_chrome_binary(browser_override)?;
+        let detected = find_browser(browser_override)?;
+        match detected.kind {
+            BrowserKind::Chromium => Self::launch_chromium(
+                &detected.path,
+                headless,
+                app_mode,
+                proxy_port,
+                initial_url,
+                startup_timeout,
+            ),
+            BrowserKind::Firefox => Self::launch_firefox(
+                &detected.path,
+                headless,
+                app_mode,
+                proxy_port,
+                initial_url,
+                startup_timeout,
+            ),
+        }
+    }
+
+    fn launch_chromium(
+        chrome_bin: &Path,
+        headless: bool,
+        app_mode: bool,
+        proxy_port: Option<u16>,
+        initial_url: &str,
+        startup_timeout: Duration,
+    ) -> Result<Self, String> {
         let user_data_dir = make_temp_dir("wifi-portal-chrome-")?;
 
-        let mut cmd = Command::new(&chrome_bin);
+        let mut cmd = Command::new(chrome_bin);
         cmd.arg(format!("--user-data-dir={}", user_data_dir.display()))
             .arg("--remote-debugging-port=0")
             .arg("--remote-debugging-address=127.0.0.1")
@@ -408,6 +512,8 @@ impl CDPBrowser {
                 .arg("--window-size=1280,800")
                 .arg(initial_url);
         } else if app_mode {
+            // Pass the actual portal URL directly to --app= so Chrome keeps a true bare window
+            // without switching to full tabbed chrome on an out-of-scope navigation.
             cmd.arg(format!("--app={initial_url}"))
                 .arg("--window-size=820,680");
         } else {
@@ -485,6 +591,200 @@ impl CDPBrowser {
             }
         };
 
+        let session = Self::attach_ws(BrowserKind::Chromium, user_data_dir, child, ws, None);
+        let t = Duration::from_secs(10);
+        let _ = session.send("Page.enable", None, t);
+        let _ = session.send("Runtime.enable", None, t);
+        let _ = session.send(
+            "Security.setIgnoreCertificateErrors",
+            Some(json!({"ignore": true})),
+            t,
+        );
+        Ok(session)
+    }
+
+    fn launch_firefox(
+        firefox_bin: &Path,
+        headless: bool,
+        app_mode: bool,
+        proxy_port: Option<u16>,
+        initial_url: &str,
+        startup_timeout: Duration,
+    ) -> Result<Self, String> {
+        let user_data_dir = make_temp_dir("wifi-portal-firefox-")?;
+
+        // Configure isolated Firefox profile with SOCKS5 remote DNS and no HTTPS-First upgrade
+        let mut prefs = String::from(
+            "user_pref(\"browser.shell.checkDefaultBrowser\", false);\n\
+             user_pref(\"dom.security.https_first\", false);\n\
+             user_pref(\"dom.security.https_first_pbm\", false);\n\
+             user_pref(\"browser.tabs.warnOnClose\", false);\n\
+             user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n\
+             user_pref(\"toolkit.telemetry.enabled\", false);\n\
+             user_pref(\"browser.startup.homepage\", \"about:blank\");\n\
+             user_pref(\"browser.startup.page\", 0);\n",
+        );
+        if let Some(p) = proxy_port {
+            prefs.push_str(&format!(
+                "user_pref(\"network.proxy.type\", 1);\n\
+                 user_pref(\"network.proxy.socks\", \"127.0.0.1\");\n\
+                 user_pref(\"network.proxy.socks_port\", {p});\n\
+                 user_pref(\"network.proxy.socks_version\", 5);\n\
+                 user_pref(\"network.proxy.socks_remote_dns\", true);\n\
+                 user_pref(\"network.proxy.no_proxies_on\", \"\");\n"
+            ));
+        }
+        if app_mode && !headless {
+            prefs.push_str(
+                "user_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", true);\n",
+            );
+            let chrome_dir = user_data_dir.join("chrome");
+            let _ = fs::create_dir_all(&chrome_dir);
+            let _ = fs::write(
+                chrome_dir.join("userChrome.css"),
+                "#navigator-toolbox { visibility: collapse !important; }\n",
+            );
+        }
+        fs::write(user_data_dir.join("user.js"), prefs)
+            .map_err(|e| format!("Failed writing Firefox user.js: {e}"))?;
+
+        let mut cmd = Command::new(firefox_bin);
+        cmd.arg("--no-remote")
+            .arg("--profile")
+            .arg(&user_data_dir)
+            .arg("--remote-debugging-port=0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        if headless {
+            cmd.arg("--headless");
+        } else if app_mode {
+            cmd.arg("--width=820").arg("--height=680");
+        } else {
+            cmd.arg("--width=920").arg("--height=740");
+        }
+        cmd.arg("about:blank");
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn Firefox ({}): {e}", firefox_bin.display()))?;
+
+        // Read stderr in background to capture "WebDriver BiDi listening on ws://127.0.0.1:<port>"
+        let ws_found: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        if let Some(stderr) = child.stderr.take() {
+            let ws_bg = ws_found.clone();
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(idx) = line.find("ws://127.0.0.1:") {
+                        let url_part = line[idx..].split_whitespace().next().unwrap_or("");
+                        if !url_part.is_empty() {
+                            let full = if url_part.ends_with("/session") {
+                                url_part.to_string()
+                            } else {
+                                format!("{}/session", url_part.trim_end_matches('/'))
+                            };
+                            *ws_bg.lock().unwrap() = Some(full);
+                        }
+                    }
+                }
+            });
+        }
+
+        let port_file = user_data_dir.join("WebDriverBiDiActivePort");
+        let deadline = Instant::now() + startup_timeout;
+        let mut ws_url: Option<String> = None;
+
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                let _ = fs::remove_dir_all(&user_data_dir);
+                return Err(format!("Firefox exited early with status {status}"));
+            }
+            if let Some(u) = ws_found.lock().unwrap().clone() {
+                ws_url = Some(u);
+                break;
+            }
+            if port_file.exists() {
+                if let Ok(text) = fs::read_to_string(&port_file) {
+                    if let Some(first) = text.lines().next() {
+                        if let Ok(p) = first.trim().parse::<u16>() {
+                            ws_url = Some(format!("ws://127.0.0.1:{p}/session"));
+                            break;
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let Some(ws_url) = ws_url else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&user_data_dir);
+            return Err("Timed out waiting for Firefox WebDriver BiDi endpoint".into());
+        };
+
+        let ws = match SimpleWebSocket::connect(&ws_url, Duration::from_secs(10)) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&user_data_dir);
+                return Err(e);
+            }
+        };
+
+        let mut session = Self::attach_ws(BrowserKind::Firefox, user_data_dir, child, ws, None);
+        let t = Duration::from_secs(10);
+
+        session.send(
+            "session.new",
+            Some(json!({
+                "capabilities": {
+                    "alwaysMatch": {
+                        "acceptInsecureCerts": true
+                    }
+                }
+            })),
+            t,
+        )?;
+
+        let _ = session.send(
+            "session.subscribe",
+            Some(json!({
+                "events": [
+                    "browsingContext.load",
+                    "browsingContext.navigationStarted",
+                    "script.message"
+                ]
+            })),
+            t,
+        );
+
+        let tree = session.send("browsingContext.getTree", Some(json!({})), t)?;
+        let context_id = tree
+            .get("contexts")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("context"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Firefox BiDi returned no browsing context".to_string())?
+            .to_string();
+
+        session.bidi_context = Some(context_id);
+        if initial_url != "about:blank" {
+            let _ = session.navigate(initial_url);
+        }
+        Ok(session)
+    }
+
+    fn attach_ws(
+        kind: BrowserKind,
+        user_data_dir: PathBuf,
+        child: Child,
+        ws: Arc<SimpleWebSocket>,
+        bidi_context: Option<String>,
+    ) -> Self {
         let pending: Arc<Mutex<HashMap<u64, Arc<PendingReply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let handlers: Arc<Mutex<HashMap<String, Vec<EventCallback>>>> =
@@ -497,7 +797,7 @@ impl CDPBrowser {
         let closed_bg = closed.clone();
 
         thread::Builder::new()
-            .name("cdp-reader".into())
+            .name("browser-ws-reader".into())
             .spawn(move || {
                 while !closed_bg.load(Ordering::Relaxed) {
                     let raw = match ws_bg.recv_text() {
@@ -527,17 +827,17 @@ impl CDPBrowser {
                         }
                     }
                 }
-                // Wake any pending command waiters
                 let mut map = pending_bg.lock().unwrap();
                 for (_, reply) in map.drain() {
                     let mut d = reply.done.lock().unwrap();
-                    *d = Some(json!({"error": {"message": "CDP connection closed"}}));
+                    *d = Some(json!({"error": {"message": "Browser WebSocket closed"}}));
                     reply.cvar.notify_all();
                 }
             })
             .ok();
 
-        Ok(Self {
+        Self {
+            kind,
             user_data_dir,
             child: Mutex::new(Some(child)),
             ws,
@@ -545,7 +845,8 @@ impl CDPBrowser {
             pending,
             handlers,
             closed,
-        })
+            bidi_context,
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -571,6 +872,117 @@ impl CDPBrowser {
             .push(Box::new(cb));
     }
 
+    pub fn on_load<F>(&self, cb: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let ev = match self.kind {
+            BrowserKind::Chromium => "Page.loadEventFired",
+            BrowserKind::Firefox => "browsingContext.load",
+        };
+        self.on(ev, move |_| cb());
+    }
+
+    pub fn on_nav_started<F>(&self, cb: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let ev = match self.kind {
+            BrowserKind::Chromium => "Page.frameStartedLoading",
+            BrowserKind::Firefox => "browsingContext.navigationStarted",
+        };
+        self.on(ev, move |_| cb());
+    }
+
+    pub fn on_top_url<F>(&self, cb: F)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        match self.kind {
+            BrowserKind::Chromium => {
+                self.on("Page.frameNavigated", move |params| {
+                    let Some(frame) = params.get("frame") else {
+                        return;
+                    };
+                    if frame.get("parentId").is_some() {
+                        return;
+                    }
+                    if let Some(u) = frame.get("url").and_then(|v| v.as_str()) {
+                        cb(u);
+                    }
+                });
+            }
+            BrowserKind::Firefox => {
+                self.on("browsingContext.load", move |params| {
+                    if let Some(u) = params.get("url").and_then(|v| v.as_str()) {
+                        cb(u);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Install the action recorder across all future navigations AND the current document.
+    pub fn install_recorder<F>(&self, recorder_js: &str, on_payload: F) -> Result<(), String>
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        let t = Duration::from_secs(10);
+        match self.kind {
+            BrowserKind::Chromium => {
+                self.on("Runtime.bindingCalled", move |params| {
+                    if params.get("name").and_then(|v| v.as_str()) != Some("__wifiPortalRecord") {
+                        return;
+                    }
+                    if let Some(payload) = params.get("payload").and_then(|v| v.as_str()) {
+                        on_payload(payload);
+                    }
+                });
+                self.send(
+                    "Runtime.addBinding",
+                    Some(json!({"name": "__wifiPortalRecord"})),
+                    t,
+                )?;
+                self.send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({"source": recorder_js})),
+                    t,
+                )?;
+                // Also inject immediately into the already-loaded initial document (idempotent)
+                let _ = self.evaluate(recorder_js, Duration::from_secs(3));
+            }
+            BrowserKind::Firefox => {
+                self.on("script.message", move |params| {
+                    if params.get("channel").and_then(|v| v.as_str()) != Some("__wifiPortalRecord")
+                    {
+                        return;
+                    }
+                    if let Some(payload) = params
+                        .get("data")
+                        .and_then(|d| d.get("value"))
+                        .and_then(|v| v.as_str())
+                    {
+                        on_payload(payload);
+                    }
+                });
+                let fn_decl =
+                    format!("(send) => {{ window.__wifiPortalRecord = send; {recorder_js} }}");
+                self.send(
+                    "script.addPreloadScript",
+                    Some(json!({
+                        "functionDeclaration": fn_decl,
+                        "arguments": [{
+                            "type": "channel",
+                            "value": { "channel": "__wifiPortalRecord" }
+                        }]
+                    })),
+                    t,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn send(
         &self,
         method: &str,
@@ -578,7 +990,7 @@ impl CDPBrowser {
         timeout: Duration,
     ) -> Result<Value, String> {
         if self.closed.load(Ordering::Relaxed) {
-            return Err("CDP session is closed".into());
+            return Err("Browser session is closed".into());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let reply = Arc::new(PendingReply {
@@ -590,10 +1002,12 @@ impl CDPBrowser {
         let mut payload = json!({"id": id, "method": method});
         if let Some(p) = params {
             payload["params"] = p;
+        } else if self.kind == BrowserKind::Firefox {
+            payload["params"] = json!({});
         }
         self.ws
             .send_text(&payload.to_string())
-            .map_err(|e| format!("CDP send {method} failed: {e}"))?;
+            .map_err(|e| format!("Send {method} failed: {e}"))?;
 
         let mut guard = reply.done.lock().unwrap();
         let deadline = Instant::now() + timeout;
@@ -601,68 +1015,139 @@ impl CDPBrowser {
             let now = Instant::now();
             if now >= deadline {
                 self.pending.lock().unwrap().remove(&id);
-                return Err(format!("CDP command {method} timed out"));
+                return Err(format!("Browser command {method} timed out"));
             }
             let (g, _) = reply.cvar.wait_timeout(guard, deadline - now).unwrap();
             guard = g;
         }
         let msg = guard.take().unwrap();
         if let Some(err) = msg.get("error") {
-            return Err(format!("CDP {method} error: {err}"));
+            return Err(format!("Browser {method} error: {err}"));
         }
         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
     }
 
     pub fn evaluate(&self, expr: &str, timeout: Duration) -> Result<Value, String> {
-        let res = self.send(
-            "Runtime.evaluate",
-            Some(json!({
-                "expression": expr,
-                "returnByValue": true,
-                "awaitPromise": false,
-            })),
-            timeout,
-        )?;
-        if let Some(ex) = res.get("exceptionDetails") {
-            return Err(format!("JS exception: {ex}"));
+        match self.kind {
+            BrowserKind::Chromium => {
+                let res = self.send(
+                    "Runtime.evaluate",
+                    Some(json!({
+                        "expression": expr,
+                        "returnByValue": true,
+                        "awaitPromise": false,
+                    })),
+                    timeout,
+                )?;
+                if let Some(ex) = res.get("exceptionDetails") {
+                    return Err(format!("JS exception: {ex}"));
+                }
+                Ok(res
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            BrowserKind::Firefox => {
+                let ctx = self
+                    .bidi_context
+                    .as_deref()
+                    .ok_or_else(|| "Missing Firefox BiDi context".to_string())?;
+                // Serialize result via JSON.stringify so complex objects map cleanly to serde_json::Value
+                let wrapped = format!(
+                    "() => {{ const __v = ({expr}); return __v === undefined ? 'null' : JSON.stringify(__v); }}"
+                );
+                let res = self.send(
+                    "script.callFunction",
+                    Some(json!({
+                        "functionDeclaration": wrapped,
+                        "target": { "context": ctx },
+                        "awaitPromise": false,
+                    })),
+                    timeout,
+                )?;
+                if res.get("type").and_then(|v| v.as_str()) == Some("exception") {
+                    return Err(format!("Firefox JS exception: {res}"));
+                }
+                if let Some(s) = res
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .and_then(|v| v.as_str())
+                {
+                    return serde_json::from_str(s).map_err(|e| e.to_string());
+                }
+                Ok(Value::Null)
+            }
         }
-        Ok(res
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .cloned()
-            .unwrap_or(Value::Null))
     }
 
     pub fn click_point(&self, x: f64, y: f64) -> Result<(), String> {
         let t = Duration::from_secs(5);
-        self.send(
-            "Input.dispatchMouseEvent",
-            Some(json!({"type": "mouseMoved", "x": x, "y": y})),
-            t,
-        )?;
-        self.send(
-            "Input.dispatchMouseEvent",
-            Some(
-                json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
-            ),
-            t,
-        )?;
-        self.send(
-            "Input.dispatchMouseEvent",
-            Some(
-                json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
-            ),
-            t,
-        )?;
+        match self.kind {
+            BrowserKind::Chromium => {
+                self.send(
+                    "Input.dispatchMouseEvent",
+                    Some(json!({"type": "mouseMoved", "x": x, "y": y})),
+                    t,
+                )?;
+                self.send(
+                    "Input.dispatchMouseEvent",
+                    Some(json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})),
+                    t,
+                )?;
+                self.send(
+                    "Input.dispatchMouseEvent",
+                    Some(json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})),
+                    t,
+                )?;
+            }
+            BrowserKind::Firefox => {
+                let ctx = self
+                    .bidi_context
+                    .as_deref()
+                    .ok_or_else(|| "Missing Firefox BiDi context".to_string())?;
+                let ix = x.round() as i64;
+                let iy = y.round() as i64;
+                self.send(
+                    "input.performActions",
+                    Some(json!({
+                        "context": ctx,
+                        "actions": [{
+                            "type": "pointer",
+                            "id": "mouse",
+                            "parameters": { "pointerType": "mouse" },
+                            "actions": [
+                                { "type": "pointerMove", "x": ix, "y": iy, "origin": "viewport" },
+                                { "type": "pointerDown", "button": 0 },
+                                { "type": "pointerUp", "button": 0 }
+                            ]
+                        }]
+                    })),
+                    t,
+                )?;
+            }
+        }
         Ok(())
     }
 
     pub fn navigate(&self, url: &str) -> Result<(), String> {
-        self.send(
-            "Page.navigate",
-            Some(json!({"url": url})),
-            Duration::from_secs(10),
-        )?;
+        let t = Duration::from_secs(10);
+        match self.kind {
+            BrowserKind::Chromium => {
+                self.send("Page.navigate", Some(json!({"url": url})), t)?;
+            }
+            BrowserKind::Firefox => {
+                let ctx = self
+                    .bidi_context
+                    .as_deref()
+                    .ok_or_else(|| "Missing Firefox BiDi context".to_string())?;
+                self.send(
+                    "browsingContext.navigate",
+                    Some(json!({ "context": ctx, "url": url, "wait": "none" })),
+                    t,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -690,7 +1175,7 @@ impl CDPBrowser {
     }
 }
 
-impl Drop for CDPBrowser {
+impl Drop for BrowserSession {
     fn drop(&mut self) {
         self.close();
     }
