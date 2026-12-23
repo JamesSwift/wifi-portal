@@ -44,8 +44,7 @@ cp config.example.toml ~/.config/wifi-portal/config.toml
 
 ## Technical Details
 
-<details>
-<summary>How it works under the hood</summary>
+### How it works
 
 1. **Zero-packet stall detection:** Reads `/proc/net/dev` (auto-detected VPN tunnel TX packets with `0` RX replies) and `/proc/net/snmp` (`Tcp.RetransSegs` without incoming segments) in memory once per second to spot unanswered traffic in ~2 seconds.
 2. **Event-driven hooks:** Subscribes directly to NetworkManager D-Bus (`zbus`), FreeDesktop Desktop Notifications (`org.freedesktop.Notifications` action buttons), and Tailscale's `/run/tailscale/tailscaled.sock` IPN bus (if present), with a relaxed 60s backup poll (`--interval 60`, or `--interval 0` for purely reactive mode).
@@ -56,25 +55,19 @@ cp config.example.toml ~/.config/wifi-portal/config.toml
    - Headless replay navigates straight to the detected portal URL, uses trusted mouse/pointer events and resilient element scoring, and falls back to a visible window if internet isn't restored within 10 seconds.
    - *(Ladybird support is planned once it leaves alpha and standardizes automation/proxy flags.)*
 
-</details>
-
-<details>
-<summary>Security & privacy model</summary>
+### Security & privacy model
 
 - **Ephemeral browser profile:** Every portal session runs in a fresh temporary profile directory (no cookies, extensions, or access to your normal profile), deleted immediately on exit.
 - **Keyring password storage:** `type="password"` inputs are stored in your desktop keyring via `org.freedesktop.secrets` (KWallet, GNOME Keyring, KeePassXC) and referenced only by a random `secret_ref` ID in `~/.config/wifi-portal/profiles/` (`0600`). If no keyring is available, passwords are omitted rather than written in plaintext. Pass `--no-record-passwords` (or `record_passwords = false` in `config.toml`) to disable password capture.
 - **Self-signed portal certificates:** Certificate errors are ignored *only* inside the throwaway portal window so Cisco/hotel self-signed certs don't block headless replay.
 - **CAPTCHA handling:** If a CAPTCHA widget (reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha) is detected during headless replay, replay aborts immediately and opens the visible window for you to solve directly.
 
-</details>
-
-<details>
-<summary>Background service, locked screens, and boot-time linger</summary>
+### Background service, locked screens, and boot-time linger
 
 `wifi-portal.service` runs as a `systemd --user` service under `graphical-session.target`:
 
 - **Locked screen / sleep & wake:** Keeps running while your screen is locked, so saved hotspots reconnect automatically even before you unlock.
-- **Starting before first GUI login (optional):** If you want headless auto-login to run at boot before anyone logs into the desktop, enable systemd user lingering and target `default.target`:
+- **Starting before first GUI login (optional):** If you want headless auto-login to run at boot before anyone logs into the desktop, enable systemd user lingering:
   ```bash
   loginctl enable-linger "$USER"
   ```
@@ -85,10 +78,7 @@ cp config.example.toml ~/.config/wifi-portal/config.toml
   systemctl --user restart wifi-portal.service
   ```
 
-</details>
-
-<details>
-<summary>Build from source</summary>
+### Build from source
 
 Requires a Rust toolchain (`cargo` / `rustc`):
 
@@ -97,8 +87,6 @@ git clone https://github.com/JamesSwift/wifi-portal.git
 cd wifi-portal
 ./install.sh
 ```
-
-</details>
 
 ## License
 
