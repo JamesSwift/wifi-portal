@@ -432,6 +432,7 @@ const RECORDER_JS: &str = r##"
 
   function emit(payload) {
     try {
+      if (location.protocol !== "http:" && location.protocol !== "https:") return;
       if (typeof window.__wifiPortalRecord === "function") {
         payload.page_host = location.host;
         payload.page_path = location.pathname;

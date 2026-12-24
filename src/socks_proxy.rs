@@ -1,13 +1,21 @@
 //! Local RFC 1928 SOCKS5 proxy binding upstream DNS + TCP directly to the Wi-Fi interface.
+//!
+//! Includes a short-lived in-memory DNS cache (60s) and fast per-IP failover so lossy
+//! cellular/ferry links and DNS-snooping walled gardens (like Cisco Meraki) stay reliable.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::network::{connect_tcp_via_iface, resolve_via_wifi};
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type DnsCache = Arc<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>>;
 
 pub struct WifiSocksProxy {
     pub port: u16,
@@ -28,6 +36,7 @@ impl WifiSocksProxy {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let dns_cache: DnsCache = Arc::new(Mutex::new(HashMap::new()));
 
         thread::Builder::new()
             .name("wifi-socks5".into())
@@ -38,12 +47,14 @@ impl WifiSocksProxy {
                             let iface = iface.clone();
                             let dns = dns_servers.clone();
                             let domains = search_domains.clone();
+                            let cache = dns_cache.clone();
                             thread::spawn(move || {
                                 let _ = handle_client(
                                     client,
                                     iface.as_deref(),
                                     &dns,
                                     &domains,
+                                    &cache,
                                     allow_loopback,
                                     timeout,
                                 );
@@ -76,6 +87,7 @@ fn handle_client(
     iface: Option<&str>,
     dns_servers: &[String],
     search_domains: &[String],
+    dns_cache: &DnsCache,
     allow_loopback: bool,
     timeout: Duration,
 ) -> std::io::Result<()> {
@@ -139,6 +151,7 @@ fn handle_client(
         iface,
         dns_servers,
         search_domains,
+        dns_cache,
         allow_loopback,
         timeout,
     ) {
@@ -151,7 +164,7 @@ fn handle_client(
 
     client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
 
-    // 3. Bidirectional relay (clear short read timeouts so idle keep-alive tunnels don't drop)
+    // 3. Bidirectional relay
     let _ = client.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = upstream.set_read_timeout(Some(Duration::from_secs(60)));
 
@@ -170,12 +183,50 @@ fn handle_client(
     Ok(())
 }
 
+fn resolve_cached(
+    host: &str,
+    iface: &str,
+    dns_servers: &[String],
+    search_domains: &[String],
+    dns_cache: &DnsCache,
+    timeout: Duration,
+) -> Result<Vec<IpAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+
+    let key = host.to_ascii_lowercase();
+    {
+        let cache = dns_cache.lock().unwrap();
+        if let Some((ips, ts)) = cache.get(&key) {
+            if ts.elapsed() < DNS_CACHE_TTL && !ips.is_empty() {
+                return Ok(ips.clone());
+            }
+        }
+    }
+
+    let (ips, _) = resolve_via_wifi(
+        host,
+        iface,
+        dns_servers,
+        timeout.min(Duration::from_secs(4)),
+        search_domains,
+    )?;
+    dns_cache
+        .lock()
+        .unwrap()
+        .insert(key, (ips.clone(), Instant::now()));
+    Ok(ips)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn connect_upstream(
     host: &str,
     port: u16,
     iface: Option<&str>,
     dns_servers: &[String],
     search_domains: &[String],
+    dns_cache: &DnsCache,
     allow_loopback: bool,
     timeout: Duration,
 ) -> Result<TcpStream, String> {
@@ -194,19 +245,30 @@ fn connect_upstream(
         return TcpStream::connect((host, port)).map_err(|e| e.to_string());
     };
 
-    let (ips, _) = resolve_via_wifi(
+    let ips = resolve_cached(
         host,
         ifname,
         dns_servers,
-        timeout.min(Duration::from_secs(5)),
         search_domains,
+        dns_cache,
+        timeout,
     )?;
 
+    // Use a snappier per-IP connect timeout when multiple IPs exist so one dropped SYN
+    // doesn't stall for 10s before failing over to the next IP.
+    let per_ip_timeout = if ips.len() > 1 {
+        timeout.min(Duration::from_millis(3500))
+    } else {
+        timeout.min(Duration::from_secs(6))
+    };
+
     let mut last_err = String::from("connect failed");
-    for ip in ips {
-        match connect_tcp_via_iface(SocketAddr::new(ip, port), Some(ifname), timeout) {
-            Ok(s) => return Ok(s),
-            Err(e) => last_err = e.to_string(),
+    for _pass in 0..2 {
+        for &ip in &ips {
+            match connect_tcp_via_iface(SocketAddr::new(ip, port), Some(ifname), per_ip_timeout) {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = e.to_string(),
+            }
         }
     }
     Err(format!(

@@ -670,6 +670,20 @@ pub fn dns_query_via_iface(
     Ok(ips)
 }
 
+/// Return true if `iface` has at least one global (non-link-local) IPv6 address.
+fn iface_has_global_ipv6(iface: &str) -> bool {
+    let Ok(content) = fs::read_to_string("/proc/net/if_inet6") else {
+        return false;
+    };
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 6 && parts[5] == iface && parts[3] == "00" {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn resolve_via_wifi(
     hostname: &str,
     iface: &str,
@@ -688,14 +702,26 @@ pub fn resolve_via_wifi(
         }
     }
 
+    // Try IPv4 A records across ALL DNS servers with fast retries first — on IPv4-only
+    // public Wi-Fi, falling back to AAAA after a single dropped UDP packet returns
+    // unreachable IPv6 addresses and causes ERR_SOCKS_CONNECTION_FAILED.
+    let qtypes: &[u16] = if !iface.is_empty() && !iface_has_global_ipv6(iface) {
+        &[DNS_TYPE_A]
+    } else {
+        &[DNS_TYPE_A, DNS_TYPE_AAAA]
+    };
+
+    let per_try = timeout.min(Duration::from_millis(1800));
     let mut last_err = String::from("no DNS servers");
-    for cand in &candidates {
-        for dns_srv in dns_servers {
-            for qtype in [DNS_TYPE_A, DNS_TYPE_AAAA] {
-                match dns_query_via_iface(cand, dns_srv, iface, qtype, timeout) {
-                    Ok(ips) if !ips.is_empty() => return Ok((ips, dns_srv.clone())),
-                    Ok(_) => {}
-                    Err(e) => last_err = e,
+    for &qtype in qtypes {
+        for _attempt in 0..2 {
+            for cand in &candidates {
+                for dns_srv in dns_servers {
+                    match dns_query_via_iface(cand, dns_srv, iface, qtype, per_try) {
+                        Ok(ips) if !ips.is_empty() => return Ok((ips, dns_srv.clone())),
+                        Ok(_) => {}
+                        Err(e) => last_err = e,
+                    }
                 }
             }
         }
