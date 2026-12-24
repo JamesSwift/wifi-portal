@@ -291,6 +291,190 @@ pub fn delete_profile(ssid: &str) -> bool {
     fs::remove_file(path).is_ok()
 }
 
+pub fn profile_has_passwords(profile: &PortalProfile) -> bool {
+    profile
+        .actions
+        .iter()
+        .any(|a| a.secret_ref.is_some() || a.target.r#type.eq_ignore_ascii_case("password"))
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    a.chars()
+        .zip(b.chars())
+        .take_while(|(ca, cb)| ca == cb)
+        .count()
+}
+
+fn is_generic_ssid_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "wifi"
+            | "wi"
+            | "fi"
+            | "wlan"
+            | "free"
+            | "guest"
+            | "public"
+            | "hotspot"
+            | "internet"
+            | "open"
+            | "access"
+            | "visitor"
+            | "portal"
+            | "the"
+            | "5g"
+            | "2g"
+    )
+}
+
+fn ssid_tokens(ssid: &str) -> Vec<String> {
+    ssid.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| s.len() >= 3 && !is_generic_ssid_token(s))
+        .map(String::from)
+        .collect()
+}
+
+fn registrable_domain(url_or_host: &str) -> Option<String> {
+    let host = if let Some(rest) = url_or_host
+        .strip_prefix("http://")
+        .or_else(|| url_or_host.strip_prefix("https://"))
+    {
+        rest.split('/').next().unwrap_or("")
+    } else {
+        url_or_host
+    };
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    // Ignore connectivitycheck hosts (not actual portal domains)
+    if host.contains("gstatic.com") || host.contains("kde.org") || host.contains("neverssl.com") {
+        return None;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() >= 2 {
+        Some(format!(
+            "{}.{}",
+            parts[parts.len() - 2],
+            parts[parts.len() - 1]
+        ))
+    } else {
+        Some(host)
+    }
+}
+
+/// Score similarity in [0.0, 1.0] between a new SSID (+ optional detected portal URL)
+/// and an existing saved profile. Returns 0.0 if the candidate uses passwords or is unrelated.
+pub fn score_similar_profile(
+    target_ssid: &str,
+    target_portal_url: Option<&str>,
+    candidate: &PortalProfile,
+) -> f64 {
+    if candidate.actions.is_empty() || profile_has_passwords(candidate) {
+        return 0.0;
+    }
+    if candidate.ssid.eq_ignore_ascii_case(target_ssid) {
+        return 1.0;
+    }
+
+    let a = target_ssid.to_ascii_lowercase();
+    let b = candidate.ssid.to_ascii_lowercase();
+    let min_len = a.chars().count().min(b.chars().count());
+    let max_len = a.chars().count().max(b.chars().count());
+    if min_len < 4 || max_len == 0 {
+        return 0.0;
+    }
+
+    let lcp = common_prefix_len(&a, &b);
+    let lcp_ratio = (lcp as f64) / (min_len as f64);
+
+    let dist = levenshtein(&a, &b);
+    let lev_sim = 1.0 - (dist as f64) / (max_len as f64);
+
+    let ta = ssid_tokens(&a);
+    let tb = ssid_tokens(&b);
+    let shared_tokens = ta.iter().filter(|t| tb.contains(t)).count();
+    let token_sim = if ta.is_empty() || tb.is_empty() {
+        0.0
+    } else {
+        let union = ta.len() + tb.len() - shared_tokens;
+        (shared_tokens as f64) / (union as f64)
+    };
+
+    // Portal domain match bonus (e.g. both hotspots redirect to *.network-auth.com)
+    let cur_dom = target_portal_url.and_then(registrable_domain);
+    let cand_dom = registrable_domain(&candidate.portal_url).or_else(|| {
+        candidate
+            .actions
+            .first()
+            .and_then(|act| registrable_domain(&act.page_host))
+    });
+    let same_portal_domain = cur_dom.is_some() && cur_dom == cand_dom;
+
+    // Require at least one concrete non-generic signal so "Patient_WiFi" vs "Guest_WiFi" never match
+    let has_concrete_signal = lcp >= 6 || shared_tokens >= 1 || (lev_sim >= 0.65 && lcp >= 4);
+    if !has_concrete_signal {
+        return 0.0;
+    }
+
+    let mut base = lcp_ratio.max(lev_sim).max(token_sim);
+    if same_portal_domain {
+        base = (base + 0.20).min(0.99);
+    }
+    base
+}
+
+/// Find the best non-password saved profile similar to `ssid` (minimum similarity 0.55).
+pub fn find_similar_profile(ssid: &str, portal_url: Option<&str>) -> Option<(PortalProfile, f64)> {
+    const MIN_SCORE: f64 = 0.55;
+    let profiles = list_profiles();
+    find_similar_in_list(ssid, portal_url, &profiles, MIN_SCORE)
+}
+
+fn find_similar_in_list(
+    ssid: &str,
+    portal_url: Option<&str>,
+    profiles: &[PortalProfile],
+    min_score: f64,
+) -> Option<(PortalProfile, f64)> {
+    let mut best: Option<(PortalProfile, f64)> = None;
+    for p in profiles {
+        let score = score_similar_profile(ssid, portal_url, p);
+        if score >= min_score && best.as_ref().is_none_or(|(_, bs)| score > *bs) {
+            best = Some((p.clone(), score));
+        }
+    }
+    best
+}
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH").unwrap_or_default();
     env::split_paths(&path_var)
@@ -2134,5 +2318,115 @@ mod tests {
 
         assert!(logout_ok, "headless logout replay should log out cleanly");
         assert!(!online.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fuzzy_matches_chain_ssids_and_skips_passwords() {
+        let click_action = RecordedAction {
+            kind: "click".into(),
+            delay_ms: 0,
+            page_host: "n519.network-auth.com".into(),
+            page_path: "/splash/".into(),
+            target: TargetDescriptor {
+                tag: "a".into(),
+                text: "Continue to the Internet".into(),
+                css: "#continue > a".into(),
+                ..Default::default()
+            },
+            value: None,
+            secret_ref: None,
+            checked: None,
+        };
+        let ferry = PortalProfile {
+            ssid: "FerryPublicWiFi_VesselA".into(),
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            portal_url: "https://eu.network-auth.com/splash/".into(),
+            actions: vec![click_action.clone()],
+            logout_url: None,
+            logout_actions: Vec::new(),
+        };
+        let hotel_with_pw = PortalProfile {
+            ssid: "GrandHotel_Floor1".into(),
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            portal_url: "http://portal.hotel.example/login".into(),
+            actions: vec![
+                RecordedAction {
+                    kind: "input".into(),
+                    delay_ms: 0,
+                    page_host: "portal.hotel.example".into(),
+                    page_path: "/login".into(),
+                    target: TargetDescriptor {
+                        tag: "input".into(),
+                        r#type: "password".into(),
+                        name: "pass".into(),
+                        ..Default::default()
+                    },
+                    value: None,
+                    secret_ref: Some("deadbeef".into()),
+                    checked: None,
+                },
+                click_action,
+            ],
+            logout_url: None,
+            logout_actions: Vec::new(),
+        };
+        let generic_cafe = PortalProfile {
+            ssid: "Cafe_WiFi".into(),
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            portal_url: "http://192.0.2.1/login.html".into(),
+            actions: vec![RecordedAction {
+                kind: "click".into(),
+                delay_ms: 0,
+                page_host: "192.0.2.1".into(),
+                page_path: "/login.html".into(),
+                target: TargetDescriptor {
+                    tag: "a".into(),
+                    text: "Connect".into(),
+                    ..Default::default()
+                },
+                value: None,
+                secret_ref: None,
+                checked: None,
+            }],
+            logout_url: None,
+            logout_actions: Vec::new(),
+        };
+
+        let profiles = vec![ferry, hotel_with_pw, generic_cafe];
+
+        // Sister ferries and terminals should match FerryPublicWiFi_VesselA
+        let (m1, s1) = find_similar_in_list(
+            "FerryPublicWiFi_VesselB",
+            Some("https://eu.network-auth.com/splash/abc"),
+            &profiles,
+            0.55,
+        )
+        .expect("sister vessel should fuzzy-match");
+        assert_eq!(m1.ssid, "FerryPublicWiFi_VesselA");
+        assert!(s1 >= 0.80, "expected high score, got {s1}");
+
+        let (m2, _s2) = find_similar_in_list(
+            "FerryPublicWiFi_Terminal",
+            Some("https://eu.network-auth.com/splash/def"),
+            &profiles,
+            0.55,
+        )
+        .expect("ferry terminal should fuzzy-match");
+        assert_eq!(m2.ssid, "FerryPublicWiFi_VesselA");
+
+        // Password-protected hotel profile must NEVER be reused on another SSID
+        assert!(
+            find_similar_in_list("GrandHotel_Floor2", None, &profiles, 0.55).is_none(),
+            "profiles with passwords must never be fuzzy-reused"
+        );
+
+        // Unrelated generic Wi-Fi name must NOT match Cafe_WiFi
+        assert!(
+            find_similar_in_list("Guest_WiFi", None, &profiles, 0.55).is_none(),
+            "generic Wi-Fi names should not false-match"
+        );
     }
 }

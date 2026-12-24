@@ -41,5 +41,9 @@ ignore_ssids = [
 # Passwords are never stored in plaintext JSON files.
 record_passwords = true
 
+# Try headless replay using a similar saved SSID (e.g. same ferry/hotel/cafe chain)
+# when no exact profile exists. Profiles containing passwords are never reused.
+fuzzy_match = true
+
 # Log every poll cycle
 verbose = false

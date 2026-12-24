@@ -26,8 +26,9 @@ use network::{
 };
 use notify::NotificationMonitor;
 use portal_session::{
-    delete_profile, list_profiles, load_profile, open_dhcp_browser, record_portal_login,
-    record_portal_logout, replay_portal_login, replay_portal_logout,
+    delete_profile, find_similar_profile, list_profiles, load_profile, open_dhcp_browser,
+    record_portal_login, record_portal_logout, replay_portal_login, replay_portal_logout,
+    save_profile,
 };
 
 #[derive(Parser)]
@@ -64,6 +65,10 @@ struct Cli {
     /// Skip recording type=password inputs (stored in system keyring by default)
     #[arg(long, global = true)]
     no_record_passwords: bool,
+
+    /// Disable trying similar saved SSID profiles when no exact profile exists
+    #[arg(long, global = true)]
+    no_fuzzy_match: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -211,6 +216,7 @@ struct EffectiveSettings {
     timeout: Duration,
     replay_timeout: Duration,
     record_passwords: bool,
+    fuzzy_match: bool,
 }
 
 impl EffectiveSettings {
@@ -235,6 +241,11 @@ impl EffectiveSettings {
                 false
             } else {
                 cfg.record_passwords.unwrap_or(true)
+            },
+            fuzzy_match: if cli.no_fuzzy_match {
+                false
+            } else {
+                cfg.fuzzy_match.unwrap_or(true)
             },
         }
     }
@@ -327,9 +338,49 @@ fn handle_portal(
                 wifi.ssid
             ));
         }
-    } else if !fallback_to_browser {
-        log_line(&format!("No saved profile for '{}'.", wifi.ssid));
-        return false;
+    } else {
+        // No exact profile yet — try a similar non-password saved profile (e.g. sister ferry/cafe)
+        if settings.fuzzy_match {
+            if let Some((similar, score)) = find_similar_profile(&wifi.ssid, Some(portal_url)) {
+                log_line(&format!(
+                    "No exact profile for '{}'; trying similar profile '{}' ({:.0}% match, non-password)...",
+                    wifi.ssid,
+                    similar.ssid,
+                    score * 100.0
+                ));
+                let ok = replay_portal_login::<fn() -> bool, _>(
+                    wifi,
+                    &similar,
+                    portal_url,
+                    &settings.check_url,
+                    None,
+                    settings.browser.as_deref(),
+                    settings.replay_timeout,
+                    false,
+                    log_line,
+                );
+                if ok {
+                    if let Ok(path) =
+                        save_profile(&wifi.ssid, similar.actions.clone(), portal_url, &log_line)
+                    {
+                        log_line(&format!(
+                            "Cloned working steps from '{}' -> {} for future exact matches.",
+                            similar.ssid,
+                            path.display()
+                        ));
+                    }
+                    return true;
+                }
+                log_line(&format!(
+                    "Similar profile '{}' did not unlock '{}'; opening login window...",
+                    similar.ssid, wifi.ssid
+                ));
+            }
+        }
+        if !fallback_to_browser {
+            log_line(&format!("No saved profile for '{}'.", wifi.ssid));
+            return false;
+        }
     }
 
     let (restored, _) = record_portal_login::<fn() -> bool, _>(
@@ -1106,6 +1157,10 @@ fn cmd_config(settings: &EffectiveSettings, cfg: &AppConfig) -> i32 {
     println!(
         "Passwords:   {} (stored in system keyring)",
         settings.record_passwords
+    );
+    println!(
+        "Fuzzy match: {} (reuses non-password steps across similar SSIDs)",
+        settings.fuzzy_match
     );
     let pause_state = match pause_remaining() {
         None => "active".to_string(),

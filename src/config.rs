@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub open_only: Option<bool>,
     pub ignore_ssids: Vec<String>,
     pub record_passwords: Option<bool>,
+    pub fuzzy_match: Option<bool>,
     pub verbose: Option<bool>,
 }
 

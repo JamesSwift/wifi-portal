@@ -3,7 +3,7 @@
 Automatic public Wi-Fi captive portal login for Linux — without ever turning off your VPN.
 
 - **VPN-friendly:** Reaches hotel/cafe/hospital splash pages directly over Wi-Fi while Tailscale, WireGuard, Mullvad, or OpenVPN stays connected.
-- **Record once, auto-login forever:** Pops up a clean bare window on new hotspots, records your clicks/forms (storing passwords in your desktop keyring), and replays them invisibly next time.
+- **Record once, auto-login forever:** Pops up a clean bare window on new hotspots, records your clicks/forms (storing passwords in your desktop keyring), and replays them invisibly next time — including fuzzy-matching sister hotspots in the same chain (without ever reusing passwords).
 - **Fast & lightweight:** ~3.2 MB Rust binary (~1.5 MB RAM idle) that detects unanswered packets in ~2 seconds with zero background probe spam.
 - **Fallback-safe:** If replay fails or a CAPTCHA appears, opens a fresh login window (or leaves a **Log In / Dismiss** notification if you close it).
 
